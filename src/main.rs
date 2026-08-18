@@ -709,9 +709,12 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
                 .map_err(|e| format!("{}: failed to open '{}': {}", prog, if_path, e))?;
             reader
         } else {
-            // Regular file — use sequential read
-            Box::new(detect::open_file_sequential(if_path)
-                .map_err(|e| format!("{}: failed to open '{}': {}", prog, if_path, e))?)
+            // Regular file — use sequential read with BufReader for
+            // small block sizes.  Without BufReader, bs=512 means one
+            // syscall per read() call (millions of calls for a 4GB ISO).
+            let file = detect::open_file_sequential(if_path)
+                .map_err(|e| format!("{}: failed to open '{}': {}", prog, if_path, e))?;
+            Box::new(std::io::BufReader::with_capacity(8 * 1024 * 1024, file))
         }
     } else {
         Box::new(std::io::stdin())
@@ -890,6 +893,10 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
     };
     let mut accum_len: usize = 0;
 
+    // Persistent conversion buffer for block/unblock: records can span
+    // multiple ibs reads. We keep unprocessed data here between iterations.
+    let mut conv_pending: Vec<u8> = Vec::new();
+
     let progress_interval = std::time::Duration::from_millis(1000); // GNU dd: 1 second
 
     // Count limit
@@ -924,7 +931,17 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
 
         // Check for pending signals
         if process_signals(s, stats, prog) {
-            // Interrupt received — exit
+            // Interrupt received — flush pending writes before exiting.
+            // Without this, data in the 4MB write-coalescing buffer is lost.
+            let _ = output.flush();
+            // Refresh partition table for block devices
+            if of_is_device {
+                if let Some(ref of_path) = s.of_path {
+                    if let Ok((canonical, _, _)) = volume::resolve_device_path(of_path) {
+                        volume::refresh_disk_properties(&canonical);
+                    }
+                }
+            }
             std::process::exit(1);
         }
 
@@ -1035,12 +1052,49 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
         };
 
         // --- Handle conv=block / conv=unblock ---
-        // block:   take newline-terminated records, replace newline with spaces, pad to cbs
-        // unblock: take cbs-sized records, replace trailing spaces with a single newline
+        // GNU dd uses a persistent conversion buffer: records can span
+        // multiple ibs reads. We accumulate unprocessed data in conv_pending
+        // and only emit complete records (block) or cbs-sized chunks (unblock).
         let final_data: Vec<u8> = if need_block {
-            conv_block(data, cbs)
+            // Append new data to pending buffer
+            conv_pending.extend_from_slice(data);
+            // Process complete records (delimited by \n)
+            let mut out = Vec::with_capacity(conv_pending.len());
+            let mut last_emit = 0;
+            for i in 0..conv_pending.len() {
+                if conv_pending[i] == b'\n' {
+                    let record = &conv_pending[last_emit..i];
+                    if record.len() >= cbs {
+                        out.extend_from_slice(&record[..cbs]);
+                    } else {
+                        out.extend_from_slice(record);
+                        out.resize(out.len() + (cbs - record.len()), b' ');
+                    }
+                    last_emit = i + 1;
+                }
+            }
+            // Keep unprocessed trailing data for next iteration
+            conv_pending = conv_pending[last_emit..].to_vec();
+            out
         } else if need_unblock {
-            conv_unblock(data, cbs)
+            // unblock: process cbs-sized chunks, replace trailing spaces with \n
+            conv_pending.extend_from_slice(data);
+            let mut out = Vec::with_capacity(conv_pending.len());
+            let mut pos = 0;
+            // Only process complete cbs-sized chunks, keep remainder
+            while pos + cbs <= conv_pending.len() {
+                let chunk = &conv_pending[pos..pos + cbs];
+                let mut last_non_space = 0;
+                for (j, &b) in chunk.iter().enumerate() {
+                    if b != b' ' { last_non_space = j + 1; }
+                }
+                out.extend_from_slice(&chunk[..last_non_space]);
+                out.push(b'\n');
+                pos += cbs;
+            }
+            // Keep unprocessed trailing data
+            conv_pending = conv_pending[pos..].to_vec();
+            out
         } else {
             data.to_vec()
         };
@@ -1139,6 +1193,54 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
         }
     }
 
+    // Handle remaining block/unblock data at EOF
+    if !conv_pending.is_empty() {
+        let final_data: Vec<u8> = if need_block {
+            // Flush remaining data as a final padded record
+            let mut out = Vec::with_capacity(cbs);
+            let record = &conv_pending[..];
+            if record.len() >= cbs {
+                out.extend_from_slice(&record[..cbs]);
+            } else {
+                out.extend_from_slice(record);
+                out.resize(out.len() + (cbs - record.len()), b' ');
+            }
+            out
+        } else if need_unblock {
+            // Flush remaining data as a final unblock record
+            let mut out = Vec::with_capacity(cbs);
+            let chunk = &conv_pending[..];
+            let mut last_non_space = 0;
+            for (j, &b) in chunk.iter().enumerate() {
+                if b != b' ' { last_non_space = j + 1; }
+            }
+            out.extend_from_slice(&chunk[..last_non_space]);
+            out.push(b'\n');
+            out
+        } else {
+            conv_pending.clone()
+        };
+        // Write the flushed data
+        let write_chunk = if twobufs { obs } else { final_data.len() };
+        let mut written_total = 0;
+        while written_total < final_data.len() {
+            let to_write = std::cmp::min(write_chunk, final_data.len() - written_total);
+            let chunk = &final_data[written_total..written_total + to_write];
+            write_output_chunk(
+                &mut output, chunk, need_sparse,
+                &mut stats.bytes_copied, prog, of_path_str,
+            )?;
+            written_total += to_write;
+        }
+        if !twobufs {
+            if written_total == obs {
+                stats.records_out_full += 1;
+            } else {
+                stats.records_out_partial += 1;
+            }
+        }
+    }
+
     finish_dd(s, stats, prog, &mut output, of_is_device)
 }
 
@@ -1183,6 +1285,7 @@ fn write_output_chunk(
 /// Each input record is delimited by newline. The newline is replaced,
 /// and the record is padded with spaces to exactly cbs bytes.
 /// If a record is longer than cbs, it is truncated to cbs.
+#[allow(dead_code)]
 fn conv_block(data: &[u8], cbs: usize) -> Vec<u8> {
     if cbs == 0 {
         return data.to_vec();
@@ -1220,6 +1323,7 @@ fn conv_block(data: &[u8], cbs: usize) -> Vec<u8> {
 /// conv=unblock: replace trailing spaces in cbs-sized records with a newline.
 /// Input is processed in cbs-sized chunks. Trailing spaces in each chunk
 /// are removed and replaced with a single newline.
+#[allow(dead_code)]
 fn conv_unblock(data: &[u8], cbs: usize) -> Vec<u8> {
     if cbs == 0 {
         return data.to_vec();
@@ -1395,8 +1499,9 @@ fn verify_output(s: &Settings) -> Result<(), String> {
             .map_err(|e| format!("{}: failed to open '{}': {}", "windd", if_path, e))?;
         reader
     } else {
-        Box::new(detect::open_file_sequential(if_path)
-            .map_err(|e| format!("{}: failed to open '{}': {}", "windd", if_path, e))?)
+        let file = detect::open_file_sequential(if_path)
+            .map_err(|e| format!("{}: failed to open '{}': {}", "windd", if_path, e))?;
+        Box::new(std::io::BufReader::with_capacity(8 * 1024 * 1024, file))
     };
 
     // Open output device for reading

@@ -22,7 +22,7 @@
 use std::io::{Read, Write, Seek, SeekFrom};
 
 const SECTOR_SIZE: usize = 512;
-const BUF_SIZE: usize = 4 * 1024 * 1024; // 4MB read-ahead / write-coalescing buffer
+const BUF_SIZE: usize = 8 * 1024 * 1024; // 8MB read-ahead / write-coalescing buffer
 
 #[cfg(windows)]
 use crate::win32::AlignedBuffer;
@@ -196,43 +196,35 @@ impl WindowsBlockDevice {
     pub fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), String> {
         let mut filled = 0;
         while filled < buf.len() {
-            // Drain read-ahead buffer first
-            while filled < buf.len() && self.read_buf_pos < self.read_buf_len {
-                buf[filled] = self.read_buf.buf()[self.read_buf_pos];
-                filled += 1;
-                self.read_buf_pos += 1;
+            // Drain read-ahead buffer first — use copy_from_slice for speed
+            // (the original byte-by-byte loop was a major bottleneck for reads).
+            if self.read_buf_pos < self.read_buf_len {
+                let avail = self.read_buf_len - self.read_buf_pos;
+                let to_copy = std::cmp::min(avail, buf.len() - filled);
+                buf[filled..filled + to_copy].copy_from_slice(
+                    &self.read_buf.buf()[self.read_buf_pos..self.read_buf_pos + to_copy]
+                );
+                filled += to_copy;
+                self.read_buf_pos += to_copy;
             }
             if filled == buf.len() { break; }
 
-            let need = buf.len() - filled;
-            if need >= SECTOR_SIZE {
-                // Direct read into caller's buffer (sector-aligned amount)
-                let aligned = (need / SECTOR_SIZE) * SECTOR_SIZE;
-                let mut n = 0u32;
-                let r = unsafe {
-                    windows::Win32::Storage::FileSystem::ReadFile(
-                        self.handle, Some(&mut buf[filled..filled + aligned]), Some(&mut n), None,
-                    )
-                };
-                if r.is_err() || n == 0 {
-                    return Err(format!("Read failed at offset {}", filled));
-                }
-                filled += n as usize;
-            } else {
-                // Read into aligned read-ahead buffer, then copy out
-                let read_cap = self.read_buf.capacity();
-                let mut n = 0u32;
-                let r = unsafe {
-                    windows::Win32::Storage::FileSystem::ReadFile(
-                        self.handle, Some(&mut self.read_buf.buf()[..read_cap]), Some(&mut n), None,
-                    )
-                };
-                if r.is_err() || n == 0 {
-                    return Err("Read failed".to_string());
-                }
-                self.read_buf_pos = 0;
-                self.read_buf_len = n as usize;
+            // NO_BUFFERING requires the ReadFile buffer address to be
+            // sector-aligned.  The caller's `buf` is a Vec<u8> which does
+            // NOT guarantee 512-byte alignment.  Therefore ALL reads must
+            // go through the aligned read_buf, never directly into `buf`.
+            let read_cap = self.read_buf.capacity();
+            let mut n = 0u32;
+            let r = unsafe {
+                windows::Win32::Storage::FileSystem::ReadFile(
+                    self.handle, Some(&mut self.read_buf.buf()[..read_cap]), Some(&mut n), None,
+                )
+            };
+            if r.is_err() || n == 0 {
+                return Err(format!("Read failed at offset {}", filled));
             }
+            self.read_buf_pos = 0;
+            self.read_buf_len = n as usize;
         }
         Ok(())
     }
