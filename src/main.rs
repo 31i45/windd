@@ -1278,41 +1278,58 @@ fn finish_dd(
 
 // ===== Statistics printing (GNU dd compatible format) =====
 
-fn print_stats(s: &Settings, stats: &Stats, prog: &str, is_progress: bool) {
+fn print_stats(s: &Settings, stats: &mut Stats, prog: &str, is_progress: bool) {
     // status=none: suppress all output except errors
     if s.status == StatusLevel::None && !is_progress {
         return;
     }
 
-    // If this is a progress line, we need a newline before the final stats
-    if !is_progress && stats.progress_printed {
+    // If a progress line is currently displayed (\r without \n), we MUST
+    // emit a newline first to move to a fresh line before printing stats.
+    // Without this, records/bytes lines get appended to the progress line.
+    if stats.progress_printed {
         eprint!("\n");
+        stats.progress_printed = false; // prevent double \n
+    }
+
+    // For is_progress (Ctrl+Break signal): only print the transfer stats,
+    // not records. GNU dd's SIGUSR1 handler prints a one-line summary.
+    if is_progress {
+        let elapsed = stats.start.elapsed().as_secs_f64();
+        if elapsed > 0.0 {
+            let speed_bps = stats.bytes_copied as f64 / elapsed;
+            eprintln!("{} bytes ({}, {}) copied, {} s, {}",
+                stats.bytes_copied,
+                format_decimal(stats.bytes_copied),
+                format_binary(stats.bytes_copied),
+                format_elapsed(elapsed),
+                format_speed(speed_bps),
+            );
+        }
+        return;
     }
 
     // status=noxfer: print records but suppress bytes/speed
     // status=Default: print records + bytes/speed
     // status=Progress: print records + bytes/speed (final)
-    let show_xfer = s.status != StatusLevel::Noxfer || is_progress;
+    let show_xfer = s.status != StatusLevel::Noxfer;
 
     eprintln!("{}+{} records in", stats.records_in_full, stats.records_in_partial);
     eprintln!("{}+{} records out", stats.records_out_full, stats.records_out_partial);
 
     if show_xfer {
-        if !is_progress {
-            // Final stats: print bytes copied, speed, etc.
-            let elapsed = stats.start.elapsed().as_secs_f64();
-            if elapsed > 0.0 {
-                let speed_bps = stats.bytes_copied as f64 / elapsed;
-                eprintln!("{} bytes ({}, {}) copied, {} s, {}",
-                    stats.bytes_copied,
-                    format_decimal(stats.bytes_copied),
-                    format_binary(stats.bytes_copied),
-                    format_elapsed(elapsed),
-                    format_speed(speed_bps),
-                );
-            } else {
-                eprintln!("{} bytes copied", stats.bytes_copied);
-            }
+        let elapsed = stats.start.elapsed().as_secs_f64();
+        if elapsed > 0.0 {
+            let speed_bps = stats.bytes_copied as f64 / elapsed;
+            eprintln!("{} bytes ({}, {}) copied, {} s, {}",
+                stats.bytes_copied,
+                format_decimal(stats.bytes_copied),
+                format_binary(stats.bytes_copied),
+                format_elapsed(elapsed),
+                format_speed(speed_bps),
+            );
+        } else {
+            eprintln!("{} bytes copied", stats.bytes_copied);
         }
     }
 
