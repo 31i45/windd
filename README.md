@@ -1,15 +1,3 @@
----
-AIGC:
-  ContentProducer: '001191110102MAD55U9H0F10002'
-  ContentPropagator: '001191110102MAD55U9H0F10002'
-  Label: '1'
-  ProduceID: 'c71607f3-0229-48e5-a79d-8c6dad5e087f'
-  PropagateID: 'c71607f3-0229-48e5-a79d-8c6dad5e087f'
-  ReservedCode1: '1c6d1a70-70a6-4e7d-b81e-aba7ec47e4f0'
-  ReservedCode2: '1c6d1a70-70a6-4e7d-b81e-aba7ec47e4f0'
-
----
-
 # windd
 
 A native Windows `dd` command — because the existing options all suck.
@@ -184,5 +172,3 @@ No Tauri, no serde, no tokio, no clap — just the bare minimum.
 ## License
 
 MIT
-
-> AI生成
