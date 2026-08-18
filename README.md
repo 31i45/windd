@@ -1,3 +1,14 @@
+---
+AIGC:
+  ContentProducer: '001191110102MAD55U9H0F10002'
+  ContentPropagator: '001191110102MAD55U9H0F10002'
+  Label: '1'
+  ProduceID: '0b56929d-5b20-402a-be4c-5cc2363517e2'
+  PropagateID: '0b56929d-5b20-402a-be4c-5cc2363517e2'
+  ReservedCode1: 'b2c4881f-4aae-4863-b5d8-42a00013893e'
+  ReservedCode2: 'b2c4881f-4aae-4863-b5d8-42a00013893e'
+---
+
 # windd
 
 A native Windows `dd` command — because the existing options all suck.
@@ -172,3 +183,10 @@ No Tauri, no serde, no tokio, no clap — just the bare minimum.
 ## License
 
 MIT
+<<<<<<< HEAD
+=======
+
+> AI生成
+>>>>>>> eaff5a9 (chore: remove AIGC metadata from README, untrack exe files)
+
+> AI生成

@@ -1,8 +1,4 @@
 /target
 /.temp
-*.pdb
-
-# Ignore all exe except our two deliverables
 *.exe
-!windd.exe
-!windd_setup.exe
+*.pdb
