@@ -21,8 +21,63 @@ mod flasher;
 mod conv_tables;
 
 use block_device::{OpenMode, WindowsBlockDevice};
+use std::borrow::Cow;
 use std::io::{Read, Write, SeekFrom};
 use std::time::Instant;
+
+// ===== Output target enum =====
+//
+// We need an enum instead of Box<dyn Write> because conv=sparse requires
+// seeking past all-NUL blocks, which is only possible on devices/files
+// that implement Seek.  With Box<dyn Write> we cannot downcast to Seek,
+// so sparse would silently write zeros instead of seeking.
+//
+// OutputTarget::Device wraps WindowsBlockDevice (implements Write + Seek).
+// OutputTarget::Stdout wraps std::io::Stdout (Write only, no Seek).
+
+#[cfg(windows)]
+enum OutputTarget {
+    Device(WindowsBlockDevice),
+    Stdout(std::io::Stdout),
+}
+
+#[cfg(windows)]
+impl Write for OutputTarget {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            OutputTarget::Device(d) => d.write(buf),
+            OutputTarget::Stdout(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            OutputTarget::Device(d) => Write::flush(d),
+            OutputTarget::Stdout(s) => s.flush(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl OutputTarget {
+    /// Try to seek forward by `n` bytes (for conv=sparse).
+    /// Returns true if seek succeeded (device), false if not possible (stdout).
+    fn try_sparse_seek(&mut self, n: u64) -> bool {
+        match self {
+            OutputTarget::Device(d) => d.seek_relative(n as i64).is_ok(),
+            OutputTarget::Stdout(_) => false,
+        }
+    }
+
+    /// Set the final file size (for conv=sparse on regular files).
+    /// On a raw device this is a no-op. On a regular file, this calls
+    /// SetEndOfFile to create the correct file size including holes.
+    fn finalize_sparse_size(&mut self, size: u64) -> Result<(), String> {
+        match self {
+            OutputTarget::Device(d) if !d.is_raw_device() => d.set_file_size(size),
+            _ => Ok(()),
+        }
+    }
+}
 
 // ===== Program name detection =====
 //
@@ -797,7 +852,8 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
     #[allow(unused_assignments)]
     let _vol_guards: Vec<()>;
 
-    let mut output: Box<dyn Write> = if let Some(ref of_path) = s.of_path {
+    #[cfg(windows)]
+    let mut output: OutputTarget = if let Some(ref of_path) = s.of_path {
         if of_is_device {
             // Resolve device path (e.g. "E:" → "\\.\PhysicalDriveN")
             let (canonical, disk_idx, is_physical) = volume::resolve_device_path(of_path)?;
@@ -828,7 +884,7 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
                     dev.seek(seek_bytes)
                         .map_err(|e| format!("{}: failed to seek '{}': {}", prog, of_path, e))?;
                 }
-                Box::new(dev)
+                OutputTarget::Device(dev)
             } else {
                 // Volume-level write (e.g. "\\.\E:" — a specific partition volume)
                 // Lock + dismount the volume before writing.
@@ -839,11 +895,10 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
                     dev.seek(seek_bytes)
                         .map_err(|e| format!("{}: failed to seek '{}': {}", prog, of_path, e))?;
                 }
-                Box::new(dev)
+                OutputTarget::Device(dev)
             }
         } else {
             // Regular file output
-            #[cfg(windows)]
             { _vol_guards = Vec::new(); }
             let notrunc = s.conv.contains(&Conv::Notrunc) || oflag_append;
             let excl = s.conv.contains(&Conv::Excl);
@@ -858,12 +913,11 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
                 dev.seek(seek_bytes)
                     .map_err(|e| format!("{}: failed to seek '{}': {}", prog, of_path, e))?;
             }
-            Box::new(dev)
+            OutputTarget::Device(dev)
         }
     } else {
-        #[cfg(windows)]
         { _vol_guards = Vec::new(); }
-        Box::new(std::io::stdout())
+        OutputTarget::Stdout(std::io::stdout())
     };
 
     // --- Main copy loop ---
@@ -1055,7 +1109,7 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
         // GNU dd uses a persistent conversion buffer: records can span
         // multiple ibs reads. We accumulate unprocessed data in conv_pending
         // and only emit complete records (block) or cbs-sized chunks (unblock).
-        let final_data: Vec<u8> = if need_block {
+        let final_data: Cow<[u8]> = if need_block {
             // Append new data to pending buffer
             conv_pending.extend_from_slice(data);
             // Process complete records (delimited by \n)
@@ -1075,7 +1129,7 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
             }
             // Keep unprocessed trailing data for next iteration
             conv_pending = conv_pending[last_emit..].to_vec();
-            out
+            Cow::Owned(out)
         } else if need_unblock {
             // unblock: process cbs-sized chunks, replace trailing spaces with \n
             conv_pending.extend_from_slice(data);
@@ -1094,9 +1148,9 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
             }
             // Keep unprocessed trailing data
             conv_pending = conv_pending[pos..].to_vec();
-            out
+            Cow::Owned(out)
         } else {
-            data.to_vec()
+            Cow::Borrowed(data)
         };
 
         // --- Write to output ---
@@ -1245,8 +1299,9 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
 }
 
 /// Write a chunk to output, handling conv=sparse by seeking past all-NUL blocks.
+#[cfg(windows)]
 fn write_output_chunk(
-    output: &mut Box<dyn Write>,
+    output: &mut OutputTarget,
     chunk: &[u8],
     sparse: bool,
     bytes_copied: &mut u64,
@@ -1254,109 +1309,45 @@ fn write_output_chunk(
     of_path: &str,
 ) -> Result<(), String> {
     if sparse && is_nul(chunk) {
-        // Skip all-NUL block: advance output position by seeking
-        // For WindowsBlockDevice (which implements Seek), this works.
-        // For stdout (no Seek), we must write the NULs.
-        use std::io::Seek;
-        let seekable: Option<&mut dyn Seek> = None; // Box<dyn Write> can't downcast to Seek
-        // Since we can't downcast, use a different approach: write zeros.
-        // For raw devices, the Write impl already handles sector alignment.
-        // This is a limitation: sparse optimization works only when output is a file/device.
-        // For correctness, we write the NUL block. Performance is slightly worse but correct.
-        let _ = seekable;
-        let _ = prog;
-        // Write zeros (sparse seek not possible through trait object)
-        match output.write(chunk) {
-            Ok(n) if n > 0 => { *bytes_copied += n as u64; }
-            Ok(_) => return Err(format!("{}: writing to '{}': No space left on device", prog, of_path)),
-            Err(e) => return Err(format!("{}: writing to '{}': {}", prog, of_path, e)),
+        // Skip all-NUL block: advance output position by seeking.
+        // OutputTarget::Device supports seek; Stdout does not (falls back to write).
+        if output.try_sparse_seek(chunk.len() as u64) {
+            *bytes_copied += chunk.len() as u64;
+            return Ok(());
         }
+        // Stdout or seek failed — write zeros
+        output.write_all(chunk)
+            .map_err(|e| format!("{}: writing to '{}': {}", prog, of_path, e))?;
+        *bytes_copied += chunk.len() as u64;
     } else {
-        match output.write(chunk) {
-            Ok(n) if n > 0 => { *bytes_copied += n as u64; }
-            Ok(_) => return Err(format!("{}: writing to '{}': No space left on device", prog, of_path)),
-            Err(e) => return Err(format!("{}: writing to '{}': {}", prog, of_path, e)),
-        }
+        output.write_all(chunk)
+            .map_err(|e| format!("{}: writing to '{}': {}", prog, of_path, e))?;
+        *bytes_copied += chunk.len() as u64;
     }
     Ok(())
-}
-
-/// conv=block: pad newline-terminated records with spaces to cbs size.
-/// Each input record is delimited by newline. The newline is replaced,
-/// and the record is padded with spaces to exactly cbs bytes.
-/// If a record is longer than cbs, it is truncated to cbs.
-#[allow(dead_code)]
-fn conv_block(data: &[u8], cbs: usize) -> Vec<u8> {
-    if cbs == 0 {
-        return data.to_vec();
-    }
-    let mut out = Vec::with_capacity(data.len());
-    let mut start = 0;
-    for i in 0..data.len() {
-        if data[i] == b'\n' {
-            // Record from start..i
-            let record = &data[start..i];
-            if record.len() >= cbs {
-                // Truncate to cbs
-                out.extend_from_slice(&record[..cbs]);
-            } else {
-                // Pad with spaces to cbs
-                out.extend_from_slice(record);
-                out.resize(out.len() + (cbs - record.len()), b' ');
-            }
-            start = i + 1;
-        }
-    }
-    // Handle trailing data after last newline
-    if start < data.len() {
-        let record = &data[start..];
-        if record.len() >= cbs {
-            out.extend_from_slice(&record[..cbs]);
-        } else {
-            out.extend_from_slice(record);
-            out.resize(out.len() + (cbs - record.len()), b' ');
-        }
-    }
-    out
-}
-
-/// conv=unblock: replace trailing spaces in cbs-sized records with a newline.
-/// Input is processed in cbs-sized chunks. Trailing spaces in each chunk
-/// are removed and replaced with a single newline.
-#[allow(dead_code)]
-fn conv_unblock(data: &[u8], cbs: usize) -> Vec<u8> {
-    if cbs == 0 {
-        return data.to_vec();
-    }
-    let mut out = Vec::with_capacity(data.len());
-    let mut pos = 0;
-    while pos < data.len() {
-        let end = std::cmp::min(pos + cbs, data.len());
-        let chunk = &data[pos..end];
-        // Find last non-space byte
-        let mut last_non_space = 0;
-        for (j, &b) in chunk.iter().enumerate() {
-            if b != b' ' {
-                last_non_space = j + 1;
-            }
-        }
-        out.extend_from_slice(&chunk[..last_non_space]);
-        out.push(b'\n');
-        pos += cbs;
-    }
-    out
 }
 
 fn finish_dd(
     s: &Settings,
     stats: &mut Stats,
     prog: &str,
-    output: &mut Box<dyn Write>,
+    #[cfg(windows)] output: &mut OutputTarget,
+    #[cfg(not(windows))] output: &mut Box<dyn Write>,
     of_is_device: bool,
 ) -> Result<(), String> {
     // Flush output
     if let Err(e) = output.flush() {
         return Err(format!("{}: closing output file '{}': {}", prog, s.of_path.as_deref().unwrap_or("stdout"), e));
+    }
+
+    // For conv=sparse on regular files: set the final file size.
+    // Sparse seeks create a hole in the file, but on Windows the file
+    // size only grows when actual data is written. If the entire output
+    // was sparse (all-NUL), the file would be 0 bytes. SetEndOfFile
+    // extends it to the correct size, filling the hole with zeros.
+    #[cfg(windows)]
+    if s.conv.contains(&Conv::Sparse) {
+        output.finalize_sparse_size(stats.bytes_copied)?;
     }
 
     // For block devices, refresh partition table
@@ -1549,7 +1540,6 @@ fn verify_output(s: &Settings) -> Result<(), String> {
 
 // ===== Utility: check if buffer is all NULs =====
 
-#[allow(dead_code)]
 fn is_nul(buf: &[u8]) -> bool {
     buf.iter().all(|&b| b == 0)
 }

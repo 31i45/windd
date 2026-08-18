@@ -230,6 +230,7 @@ impl WindowsBlockDevice {
     }
 
     pub fn seek(&mut self, pos: u64) -> Result<(), String> {
+        self.flush_write_pending()?;
         self.read_buf_pos = 0;
         self.read_buf_len = 0;
         let r = unsafe {
@@ -243,8 +244,8 @@ impl WindowsBlockDevice {
 
     /// Seek relative to the current position (for conv=sparse: skip NUL blocks).
     /// Equivalent to lseek(fd, size, SEEK_CUR).
-    #[allow(dead_code)]
     pub fn seek_relative(&mut self, delta: i64) -> Result<(), String> {
+        self.flush_write_pending()?;
         self.read_buf_pos = 0;
         self.read_buf_len = 0;
         let r = unsafe {
@@ -269,13 +270,17 @@ impl WindowsBlockDevice {
         if r.is_err() { Err("Failed to get file position".to_string()) } else { Ok(pos as u64) }
     }
 
-    pub fn flush(&mut self) -> Result<(), String> {
-        // Flush write-coalescing buffer: write any pending data
+    /// Returns true if this is a raw device (NO_BUFFERING active).
+    pub fn is_raw_device(&self) -> bool {
+        self.is_raw_device
+    }
+
+    /// Flush pending write-buffer data to the device/file (without FlushFileBuffers).
+    /// Called internally before seek/read operations that need the OS file
+    /// pointer to be up-to-date with the logical write position.
+    fn flush_write_pending(&mut self) -> Result<(), String> {
         if self.write_partial_len > 0 {
             if self.is_raw_device {
-                // With NO_BUFFERING, write size must be sector-aligned.
-                // Round up to next sector boundary. Remaining bytes are
-                // already zero-initialized by AlignedBuffer.
                 let aligned = ((self.write_partial_len + SECTOR_SIZE - 1) / SECTOR_SIZE) * SECTOR_SIZE;
                 Self::raw_write(self.handle, self.write_buf.sub(aligned))?;
             } else {
@@ -283,6 +288,36 @@ impl WindowsBlockDevice {
             }
             self.write_partial_len = 0;
         }
+        Ok(())
+    }
+
+    /// Set the file size to `size` bytes (for conv=sparse on regular files).
+    /// Uses SetEndOfFile, which extends the file with zeros if the current
+    /// position is beyond the existing EOF. This matches GNU dd's behavior
+    /// where sparse-seeked blocks create a sparse file with the correct size.
+    pub fn set_file_size(&mut self, size: u64) -> Result<(), String> {
+        self.flush_write_pending()?;
+        // Seek to the target size, then SetEndOfFile
+        let r = unsafe {
+            windows::Win32::Storage::FileSystem::SetFilePointerEx(
+                self.handle, size as i64, None,
+                windows::Win32::Storage::FileSystem::FILE_BEGIN,
+            )
+        };
+        if r.is_err() {
+            return Err(format!("Failed to seek for SetEndOfFile at {}", size));
+        }
+        let r = unsafe {
+            windows::Win32::Storage::FileSystem::SetEndOfFile(self.handle)
+        };
+        if r.is_err() {
+            return Err(format!("Failed to SetEndOfFile at {}", size));
+        }
+        Ok(())
+    }
+
+    pub fn flush(&mut self) -> Result<(), String> {
+        self.flush_write_pending()?;
         // For regular files, flush the OS cache to ensure data is on disk.
         // For raw devices with NO_BUFFERING, data is already on disk, but
         // FlushFileBuffers is harmless (and ensures metadata flush).
@@ -297,6 +332,11 @@ impl WindowsBlockDevice {
 #[cfg(windows)]
 impl Read for WindowsBlockDevice {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // Flush any pending writes before reading — the write buffer
+        // contains data not yet sent to WriteFile, so the OS file
+        // pointer is behind the logical position.
+        self.flush_write_pending()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
         // Use read_exact for sector-aligned reads, but return partial if at EOF
         match self.read_exact(buf) {
             Ok(()) => Ok(buf.len()),
@@ -327,6 +367,8 @@ impl Write for WindowsBlockDevice {
 #[cfg(windows)]
 impl Seek for WindowsBlockDevice {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.flush_write_pending()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
         let (distance, method) = match pos {
             SeekFrom::Start(n) => (n as i64, windows::Win32::Storage::FileSystem::FILE_BEGIN),
             SeekFrom::Current(n) => (n, windows::Win32::Storage::FileSystem::FILE_CURRENT),
