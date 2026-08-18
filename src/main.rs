@@ -421,6 +421,7 @@ struct Stats {
     start: Instant,
     last_progress: Instant,
     progress_printed: bool,
+    last_progress_line_len: usize,
 }
 
 impl Stats {
@@ -435,6 +436,7 @@ impl Stats {
             start: Instant::now(),
             last_progress: Instant::now(),
             progress_printed: false,
+            last_progress_line_len: 0,
         }
     }
 }
@@ -443,86 +445,84 @@ impl Stats {
 
 fn print_help(prog: &str) {
     // GNU dd prints --help to stdout, matching usage() in src/dd.c
-    print!(
-"Usage: {prog} [OPERAND]...\n\
-  or:  {prog} OPTION\n\
-Copy a file, converting and formatting according to the operands.\n\
-\n\
-  bs=BYTES        read and write up to BYTES bytes at a time (default: 512);\n\
-                  overrides ibs and obs\n\
-  cbs=BYTES       convert BYTES bytes at a time\n\
-  conv=CONVS      convert the file as per the comma separated symbol list\n\
-  count=N         copy only N input blocks\n\
-  ibs=BYTES       read up to BYTES bytes at a time (default: 512)\n\
-  if=FILE         read from FILE instead of standard input\n\
-  iflag=FLAGS     read as per the comma separated symbol list\n\
-  obs=BYTES       write BYTES bytes at a time (default: 512)\n\
-  of=FILE         write to FILE instead of standard output\n\
-  oflag=FLAGS     write as per the comma separated symbol list\n\
-  seek=N          (or oseek=N) skip N obs sized output blocks\n\
-  skip=N          (or iseek=N) skip N ibs sized input blocks\n\
-  status=LEVEL    The LEVEL of information to print to standard error;\n\
-                  'none' suppresses everything but error messages,\n\
-                  'noxfer' suppresses the final transfer statistics,\n\
-                  'progress' shows periodic transfer statistics\n\
-\n\
-N and BYTES may be followed by the following multiplicative suffixes:\n\
-c=1, w=2, b=512, kB=1000, K=1024, MB=1000*1000, M=1024*1024, xM=M,\n\
-GB=1000*1000*1000, G=1024*1024*1024, and so on for T, P, E, Z, Y, R, Q.\n\
-Binary prefixes can be used, too: KiB=K, MiB=M, and so on.\n\
-If N ends in 'B', it counts bytes not blocks.\n\
-\n\
-Each CONV symbol may be:\n\
-\n\
-  ascii     from EBCDIC to ASCII\n\
-  ebcdic    from ASCII to EBCDIC\n\
-  ibm       from ASCII to alternate EBCDIC\n\
-  block     pad newline-terminated records with spaces to cbs-size\n\
-  unblock   replace trailing spaces in cbs-size records with newline\n\
-  lcase     change upper case to lower case\n\
-  ucase     change lower case to upper case\n\
-  sparse    try to seek rather than write all-NUL output blocks\n\
-  swab      swap every pair of input bytes\n\
-  sync      pad every input block with NULs to ibs-size; when used\n\
-            with block or unblock, pad with spaces rather than NULs\n\
-  excl      fail if the output file already exists\n\
-  nocreat   do not create the output file\n\
-  notrunc   do not truncate the output file\n\
-  noerror   continue after read errors\n\
-  fdatasync  physically write output file data before finishing\n\
-  fsync     likewise, but also write metadata\n\
-\n\
-Each FLAG symbol may be:\n\
-\n\
-  append    append mode (makes sense only for output; conv=notrunc suggested)\n\
-  direct    use direct I/O for data\n\
-  directory  fail unless a directory\n\
-  dsync     use synchronized I/O for data\n\
-  sync      likewise, but also for metadata\n\
-  fullblock  accumulate full blocks of input (iflag only)\n\
-  nonblock  use non-blocking I/O\n\
-  noatime   do not update access time\n\
-  nocache   Request to drop cache.  Should be used with count=N or it may be slow.\n\
-  noctty    do not assign controlling terminal from file\n\
-  nofollow  do not follow symlinks\n\
-  count_bytes  treat 'count=N' as a byte count (iflag only)\n\
-  skip_bytes   treat 'skip=N' as a byte count (iflag only)\n\
-  seek_bytes   treat 'seek=N' as a byte count (oflag only)\n\
-\n\
-Sending a USR1 signal to a running 'dd' process makes it\n\
-print I/O statistics to standard error and then resume copying.\n\
-\n\
-Options are:\n\
-\n\
-  --help        display this help and exit\n\
-  --version     output version information and exit\n\
-\n\
-Non-standard extensions (windd):\n\
-  --list          List available block devices\n\
-  --verify        Verify output after write (read-back comparison)\n\
-  --decompress    Decompress .gz/.zip/.xz/.bz2 input before writing\n",
-        prog = prog
-    );
+    // Using a raw string to preserve all leading whitespace exactly.
+    let text = r##"Usage: {prog} [OPERAND]...
+  or:  {prog} OPTION
+Copy a file, converting and formatting according to the operands.
+
+  bs=BYTES        read and write up to BYTES bytes at a time (default: 512);
+                  overrides ibs and obs
+  cbs=BYTES       convert BYTES bytes at a time
+  conv=CONVS      convert the file as per the comma separated symbol list
+  count=N         copy only N input blocks
+  ibs=BYTES       read up to BYTES bytes at a time (default: 512)
+  if=FILE         read from FILE instead of stdin
+  iflag=FLAGS     read as per the comma separated symbol list
+  obs=BYTES       write BYTES bytes at a time (default: 512)
+  of=FILE         write to FILE instead of stdout
+  oflag=FLAGS     write as per the comma separated symbol list
+  seek=N          (or oseek=N) skip N obs-sized output blocks
+  skip=N          (or iseek=N) skip N ibs-sized input blocks
+  status=LEVEL    The LEVEL of information to print to stderr;
+                  'none' suppresses everything but error messages,
+                  'noxfer' suppresses the final transfer statistics,
+                  'progress' shows periodic transfer statistics
+
+N and BYTES may be followed by the following multiplicative suffixes:
+c=1, w=2, b=512, kB=1000, K=1024, MB=1000*1000, M=1024*1024, xM=M,
+GB=1000*1000*1000, G=1024*1024*1024, and so on for T, P, E, Z, Y, R, Q.
+Binary prefixes can be used, too: KiB=K, MiB=M, and so on.
+If N ends in 'B', it counts bytes not blocks.
+
+Each CONV symbol may be:
+
+  ascii     from EBCDIC to ASCII
+  ebcdic    from ASCII to EBCDIC
+  ibm       from ASCII to alternate EBCDIC
+  block     pad newline-terminated records with spaces to cbs-size
+  unblock   replace trailing spaces in cbs-size records with newline
+  lcase     change upper case to lower case
+  ucase     change lower case to upper case
+  sparse    try to seek rather than write all-NUL output blocks
+  swab      swap every pair of input bytes
+  sync      pad every input block with NULs to ibs-size; when used
+            with block or unblock, pad with spaces rather than NULs
+  excl      fail if the output file already exists
+  nocreat   do not create the output file
+  notrunc   do not truncate the output file
+  noerror   continue after read errors
+  fdatasync  physically write output file data before finishing
+  fsync     likewise, but also write metadata
+
+Each FLAG symbol may be:
+
+  append    append mode (makes sense only for output; conv=notrunc suggested)
+  direct    use direct I/O for data
+  directory  fail unless a directory
+  dsync     use synchronized I/O for data
+  sync      likewise, but also for metadata
+  fullblock  accumulate full blocks of input (iflag only)
+  nonblock  use non-blocking I/O
+  noatime   do not update access time
+  nocache   Request to drop cache.  See also oflag=sync
+  noctty    do not assign controlling terminal from file
+  nofollow  do not follow symlinks
+
+Sending a USR1 signal to a running 'dd' process makes it
+print I/O statistics to standard error and then resume copying.
+
+Options are:
+
+  --help        display this help and exit
+  --version     output version information and exit
+
+Non-standard extensions (windd):
+  --list          List available block devices
+  --verify        Verify output after write (read-back comparison)
+  --decompress    Decompress .gz/.zip/.xz/.bz2 input before writing
+"##;
+    let help = text.replace("{prog}", prog);
+    print!("{help}");
 }
 
 fn parse_args(args: Vec<String>, prog: &str) -> Result<Settings, String> {
@@ -538,10 +538,12 @@ fn parse_args(args: Vec<String>, prog: &str) -> Result<Settings, String> {
             // --version goes to stdout (matching GNU dd convention).
             // prog is "dd" when invoked as dd.exe, "windd" otherwise.
             println!("{} (windd) {}", prog, env!("CARGO_PKG_VERSION"));
-            println!("Copyright (C) 2024 windd");
+            println!("Copyright (C) 2024 windd@31i45");
             println!("License MIT <https://opensource.org/licenses/MIT>.");
             println!("This is free software: you are free to change and redistribute it.");
             println!("There is NO WARRANTY, to the extent permitted by law.");
+            println!();
+            println!("Written by 31i45.");
             std::process::exit(0);
         }
         if arg == "--list" {
@@ -1325,7 +1327,7 @@ fn print_progress(stats: &mut Stats, max_bytes: Option<u64>, _prog: &str, _is_pr
 
     let line = if let Some(total) = max_bytes {
         let pct = if total > 0 { stats.bytes_copied as f64 / total as f64 * 100.0 } else { 0.0 };
-        format!("\r{} bytes ({}, {}) copied, {} s, {}, {:.1}%",
+        format!("{} bytes ({}, {}) copied, {} s, {}, {:.1}%",
             stats.bytes_copied,
             format_decimal(stats.bytes_copied),
             format_binary(stats.bytes_copied),
@@ -1334,7 +1336,7 @@ fn print_progress(stats: &mut Stats, max_bytes: Option<u64>, _prog: &str, _is_pr
             pct,
         )
     } else {
-        format!("\r{} bytes ({}, {}) copied, {} s, {}",
+        format!("{} bytes ({}, {}) copied, {} s, {}",
             stats.bytes_copied,
             format_decimal(stats.bytes_copied),
             format_binary(stats.bytes_copied),
@@ -1342,11 +1344,22 @@ fn print_progress(stats: &mut Stats, max_bytes: Option<u64>, _prog: &str, _is_pr
             format_speed(speed),
         )
     };
-    eprint!("{}", line);
+
+    // Pad with spaces to clear any leftover from the previous (longer) progress line.
+    // Without this, shorter output leaves stale characters on the line.
+    // e.g. "1.7 MB/sB/s" instead of "1.7 MB/s".
+    let prev_len = stats.last_progress_line_len;
+    let cur_len = line.len();
+    let padded = if cur_len < prev_len {
+        let pad = " ".repeat(prev_len - cur_len);
+        format!("\r{}{}", line, pad)
+    } else {
+        format!("\r{}", line)
+    };
+    eprint!("{}", padded);
     let _ = std::io::stderr().flush();
     stats.progress_printed = true;
-    // Pad with spaces to erase old content if line got shorter
-    // (GNU dd does this to clean up the line)
+    stats.last_progress_line_len = cur_len;
 }
 
 // ===== Verify (non-standard --verify extension) =====
