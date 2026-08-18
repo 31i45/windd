@@ -2,8 +2,14 @@
 //
 // Required Windows sequence for raw disk writes:
 //   1. Lock + Dismount ALL volumes on target disk
-//   2. ... write ...
-//   3. Unlock volumes (CloseHandle) + IOCTL_DISK_UPDATE_PROPERTIES
+//   2. Open \\.\PhysicalDriveN and write raw data
+//   3. Close handles (unlocks volumes) + IOCTL_DISK_UPDATE_PROPERTIES
+//
+// Dismount is required: without it, writing the first block to the physical
+// drive overwrites the partition table, and Windows detects the corruption
+// and auto-removes the volume, causing subsequent WriteFile calls to fail
+// with ERROR_ACCESS_DENIED (0x80070005).  With lock+dismount, the volume
+// is taken offline cleanly and all blocks can be written.
 
 #[cfg(windows)]
 use windows::Win32::Foundation::HANDLE;
@@ -94,6 +100,23 @@ pub fn is_device_path(path: &str) -> bool {
     path.starts_with("/dev/")
 }
 
+// ===== Prepare volume: lock + dismount a single volume (e.g. \\\\.\E:) =====
+
+/// Lock and dismount a single volume for writing.
+/// Used when writing to a volume device path (e.g. `\\.\E:`) that
+/// couldn't be resolved to a PhysicalDrive path.
+/// Returns a Vec with a single VolumeLockGuard.
+#[cfg(windows)]
+pub fn prepare_volume_for_write(volume_path: &str) -> Result<Vec<VolumeLockGuard>, String> {
+    let g = VolumeLockGuard::lock_and_dismount(volume_path).map_err(|e| {
+        format!("Cannot lock {}: {}. Close all programs accessing the drive and retry.", volume_path, e)
+    })?;
+    Ok(vec![g])
+}
+
+#[cfg(not(windows))]
+pub fn prepare_volume_for_write(_: &str) -> Result<Vec<()>, String> { Ok(Vec::new()) }
+
 // ===== Prepare disk: brute-force enumerate all volumes on target disk =====
 
 #[cfg(windows)]
@@ -108,8 +131,8 @@ pub fn prepare_disk_for_write(
     let mut volume_paths = std::collections::HashSet::new();
     for mp in known_mountpoints { volume_paths.insert(mp.clone()); }
 
-    // Brute-force scan D:-Z: to find ALL volumes on this disk
-    for letter in b'D'..=b'Z' {
+    // Brute-force scan C:-Z: to find ALL volumes on this disk
+    for letter in b'C'..=b'Z' {
         let dl = format!("{}:", letter as char);
         if let Ok(disk) = query_volume_disk_index(&format!("\\\\.\\{}", dl)) {
             if disk == disk_index { volume_paths.insert(dl); }
@@ -218,6 +241,14 @@ pub struct VolumeLockGuard { handle: HANDLE }
 
 #[cfg(windows)]
 impl VolumeLockGuard {
+    /// Lock and dismount a volume (FSCTL_LOCK_VOLUME + FSCTL_DISMOUNT_VOLUME).
+    ///
+    /// Dismount is required: without it, writing the first block to the
+    /// physical drive overwrites the partition table, and Windows detects
+    /// the corruption and auto-removes the volume, causing subsequent
+    /// WriteFile calls to fail with ERROR_ACCESS_DENIED (0x80070005).
+    /// With lock+dismount, the volume is taken offline cleanly and all
+    /// blocks can be written to the physical drive.
     pub fn lock_and_dismount(volume_path: &str) -> Result<Self, String> {
         use std::thread;
         use std::time::Duration;

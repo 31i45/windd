@@ -91,14 +91,14 @@ pub fn open_file_sequential(path: &str) -> Result<File, String> {
             None, OPEN_EXISTING,
             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
             None,
-        ).map_err(|e| format!("Cannot open {}: {}", path, e))?;
-        Ok(File::from_raw_handle(handle.0 as *mut std::ffi::c_void))
+        ).map_err(|e| e.to_string())?;
+            Ok(File::from_raw_handle(handle.0 as *mut std::ffi::c_void))
     }
 }
 
 #[cfg(not(windows))]
 pub fn open_file_sequential(path: &str) -> Result<File, String> {
-    File::open(path).map_err(|e| format!("Cannot open {}: {}", path, e))
+    File::open(path).map_err(|e| e.to_string())
 }
 
 // ===== Shell decompression =====
