@@ -21,7 +21,9 @@
 
 use std::io::{Read, Write, Seek, SeekFrom};
 
-const SECTOR_SIZE: usize = 512;
+/// Default sector size for legacy 512n devices. Used as fallback when
+/// IOCTL_DISK_GET_DRIVE_GEOMETRY fails.
+const DEFAULT_SECTOR_SIZE: usize = 512;
 const BUF_SIZE: usize = 8 * 1024 * 1024; // 8MB read-ahead / write-coalescing buffer
 
 #[cfg(windows)]
@@ -40,6 +42,10 @@ pub struct WindowsBlockDevice {
     /// When true, I/O must be sector-aligned (NO_BUFFERING active).
     /// When false (regular file), writes go directly without alignment.
     is_raw_device: bool,
+    /// Physical sector size of the device (512 for legacy, 4096 for 4Kn).
+    /// Queried via IOCTL_DISK_GET_DRIVE_GEOMETRY on open.
+    /// All alignment calculations use this instead of a hardcoded constant.
+    sector_size: usize,
     // Write-coalescing buffer: accumulates small writes into large chunks
     // before calling WriteFile.  With NO_BUFFERING, all writes must be
     // sector-aligned, so we round up to sector boundary on flush.
@@ -86,9 +92,12 @@ impl WindowsBlockDevice {
                 None,
             ).map_err(|e| e.to_string())?;
 
+            let sector_size = query_sector_size(handle).unwrap_or(DEFAULT_SECTOR_SIZE);
+
             Ok(WindowsBlockDevice {
                 handle,
                 is_raw_device: true,
+                sector_size,
                 write_buf: AlignedBuffer::new(BUF_SIZE),
                 write_partial_len: 0,
                 read_buf: AlignedBuffer::new(BUF_SIZE),
@@ -135,6 +144,42 @@ impl WindowsBlockDevice {
             Ok(WindowsBlockDevice {
                 handle,
                 is_raw_device: false,
+                sector_size: DEFAULT_SECTOR_SIZE,
+                write_buf: AlignedBuffer::new(BUF_SIZE),
+                write_partial_len: 0,
+                read_buf: AlignedBuffer::new(BUF_SIZE),
+                read_buf_pos: 0,
+                read_buf_len: 0,
+            })
+        }
+    }
+
+    /// Open a regular file for reading with sequential scan hint.
+    /// Uses normal buffered I/O (OS cache is beneficial for reads).
+    /// The built-in 8MB read-ahead buffer replaces BufReader, eliminating
+    /// an extra copy layer for file→device dd operations.
+    pub fn open_file_read(file_path: &str) -> Result<Self, String> {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_SHARE_READ, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, FILE_FLAG_SEQUENTIAL_SCAN,
+        };
+
+        let path_wide = crate::win32::to_wide(file_path);
+
+        unsafe {
+            let handle = windows::Win32::Storage::FileSystem::CreateFileW(
+                windows::core::PCWSTR(path_wide.as_ptr()),
+                windows::Win32::Foundation::GENERIC_READ.0,
+                FILE_SHARE_READ,
+                None, OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+                None,
+            ).map_err(|e| e.to_string())?;
+
+            Ok(WindowsBlockDevice {
+                handle,
+                is_raw_device: false,
+                sector_size: DEFAULT_SECTOR_SIZE,
                 write_buf: AlignedBuffer::new(BUF_SIZE),
                 write_partial_len: 0,
                 read_buf: AlignedBuffer::new(BUF_SIZE),
@@ -193,6 +238,47 @@ impl WindowsBlockDevice {
         Ok(())
     }
 
+    /// Read up to `buf.len()` bytes (POSIX-style partial read).
+    /// Returns the actual number of bytes read (0 at EOF).
+    /// Unlike `read_exact`, this returns partial data at EOF without error.
+    /// This is the correct behavior for std::io::Read::read().
+    pub fn read_partial(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+        // Drain read-ahead buffer first
+        if self.read_buf_pos < self.read_buf_len {
+            let avail = self.read_buf_len - self.read_buf_pos;
+            let to_copy = std::cmp::min(avail, buf.len());
+            buf[..to_copy].copy_from_slice(
+                &self.read_buf.buf()[self.read_buf_pos..self.read_buf_pos + to_copy]
+            );
+            self.read_buf_pos += to_copy;
+            return Ok(to_copy);
+        }
+
+        // Read-ahead buffer empty: do one ReadFile
+        let read_cap = self.read_buf.capacity();
+        let mut n = 0u32;
+        let r = unsafe {
+            windows::Win32::Storage::FileSystem::ReadFile(
+                self.handle, Some(&mut self.read_buf.buf()[..read_cap]), Some(&mut n), None,
+            )
+        };
+        if r.is_err() || n == 0 {
+            return Ok(0); // EOF or error → 0 bytes
+        }
+        self.read_buf_pos = 0;
+        self.read_buf_len = n as usize;
+
+        // Copy from read_buf to caller's buf
+        let to_copy = std::cmp::min(self.read_buf_len, buf.len());
+        buf[..to_copy].copy_from_slice(&self.read_buf.buf()[..to_copy]);
+        self.read_buf_pos = to_copy;
+        Ok(to_copy)
+    }
+
+    /// Read exactly `buf.len()` bytes or fail. Used by verify_output.
+    /// For general reads, use `read_partial` (via the Read trait) which
+    /// returns partial data at EOF without error.
+    #[allow(dead_code)]
     pub fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), String> {
         let mut filled = 0;
         while filled < buf.len() {
@@ -281,7 +367,8 @@ impl WindowsBlockDevice {
     fn flush_write_pending(&mut self) -> Result<(), String> {
         if self.write_partial_len > 0 {
             if self.is_raw_device {
-                let aligned = ((self.write_partial_len + SECTOR_SIZE - 1) / SECTOR_SIZE) * SECTOR_SIZE;
+                let ss = self.sector_size;
+                let aligned = ((self.write_partial_len + ss - 1) / ss) * ss;
                 // Zero-fill the tail sector padding to avoid writing stale/uninitialized
                 // data to the device. AlignedBuffer is no longer zero-initialized.
                 if aligned > self.write_partial_len {
@@ -335,6 +422,42 @@ impl WindowsBlockDevice {
     }
 }
 
+/// Query physical sector size via IOCTL_DISK_GET_DRIVE_GEOMETRY.
+/// Returns 512 as fallback (works for all legacy devices).
+/// This correctly handles 4Kn (4096-byte sector) advanced format devices.
+#[cfg(windows)]
+fn query_sector_size(handle: windows::Win32::Foundation::HANDLE) -> Option<usize> {
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Ioctl::IOCTL_DISK_GET_DRIVE_GEOMETRY;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct DiskGeometry {
+        cylinders: i64,           // DISK_GEOMETRY.BytesPerSector
+        media_type: u32,          // FixedMedia, RemovableMedia, etc.
+        tracks_per_cylinder: u32,
+        sectors_per_track: u32,
+        bytes_per_sector: u32,
+    }
+
+    unsafe {
+        let mut geom = DiskGeometry::default();
+        let r = DeviceIoControl(
+            handle,
+            IOCTL_DISK_GET_DRIVE_GEOMETRY,
+            None, 0,
+            Some(&mut geom as *mut _ as *mut _),
+            std::mem::size_of::<DiskGeometry>() as u32,
+            None, None,
+        );
+        if r.is_ok() && geom.bytes_per_sector > 0 {
+            Some(geom.bytes_per_sector as usize)
+        } else {
+            None
+        }
+    }
+}
+
 // Implement std::io::Read and Write so the device can be used generically
 #[cfg(windows)]
 impl Read for WindowsBlockDevice {
@@ -344,18 +467,9 @@ impl Read for WindowsBlockDevice {
         // pointer is behind the logical position.
         self.flush_write_pending()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        // Use read_exact for sector-aligned reads, but return partial if at EOF
-        match self.read_exact(buf) {
-            Ok(()) => Ok(buf.len()),
-            Err(e) => {
-                // If it's a read failure at EOF, return 0; otherwise propagate
-                if e.contains("Read failed") {
-                    Ok(0)
-                } else {
-                    Err(std::io::Error::new(std::io::ErrorKind::Other, e))
-                }
-            }
-        }
+        // read_partial returns 0 at EOF (correct POSIX semantics)
+        self.read_partial(buf)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
     }
 }
 

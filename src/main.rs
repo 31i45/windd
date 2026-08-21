@@ -757,6 +757,9 @@ fn main() {
 // ===== Input opening =====
 
 /// Open the input source: file, compressed file, or stdin.
+/// Regular files use WindowsBlockDevice::open_file_read, which has a built-in
+/// 8MB read-ahead buffer — eliminating the extra BufReader copy layer.
+#[cfg(windows)]
 fn open_input(s: &Settings, prog: &str, _if_name: &str) -> Result<Box<dyn Read>, String> {
     if let Some(ref if_path) = s.if_path {
         if s.decompress {
@@ -765,13 +768,25 @@ fn open_input(s: &Settings, prog: &str, _if_name: &str) -> Result<Box<dyn Read>,
                 .map_err(|e| format!("{}: failed to open '{}': {}", prog, if_path, e))?;
             Ok(reader)
         } else {
-            // Regular file — use sequential read with BufReader for
-            // small block sizes.  Without BufReader, bs=512 means one
-            // syscall per read() call (millions of calls for a 4GB ISO).
-            let file = detect::open_file_sequential(if_path)
+            // Regular file — use WindowsBlockDevice with built-in 8MB read-ahead.
+            // This replaces the previous BufReader(8MB) + File combo, eliminating
+            // one copy layer. The read-ahead buffer handles small bs= sizes
+            // efficiently (one ReadFile per 8MB, not per 512 bytes).
+            let dev = WindowsBlockDevice::open_file_read(if_path)
                 .map_err(|e| format!("{}: failed to open '{}': {}", prog, if_path, e))?;
-            Ok(Box::new(std::io::BufReader::with_capacity(8 * 1024 * 1024, file)))
+            Ok(Box::new(dev))
         }
+    } else {
+        Ok(Box::new(std::io::stdin()))
+    }
+}
+
+#[cfg(not(windows))]
+fn open_input(s: &Settings, prog: &str, _if_name: &str) -> Result<Box<dyn Read>, String> {
+    if let Some(ref if_path) = s.if_path {
+        let file = detect::open_file_sequential(if_path)
+            .map_err(|e| format!("{}: failed to open '{}': {}", prog, if_path, e))?;
+        Ok(Box::new(std::io::BufReader::with_capacity(8 * 1024 * 1024, file)))
     } else {
         Ok(Box::new(std::io::stdin()))
     }
