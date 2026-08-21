@@ -3,28 +3,31 @@
 // For raw devices (\\.\PhysicalDriveN, \\.\E:) we use:
 //   FILE_FLAG_NO_BUFFERING  — bypass cache manager (no read-modify-write)
 //   FILE_FLAG_WRITE_THROUGH — write through to disk (no OS write-behind)
+//   FILE_FLAG_OVERLAPPED    — async I/O for double-buffered write pipeline
+//
+// Double-buffered async write pipeline (raw devices only):
+//   While buffer A is being written to the USB device, buffer B is being
+//   filled from the input.  When B is full, we wait for A to complete,
+//   then start writing B while filling A.  This keeps the USB bus busy
+//   100% of the time instead of ~50% with synchronous I/O.
 //
 // These flags require all I/O to be sector-aligned:
-//   1. Buffer address aligned to 512 bytes (satisfied by AlignedBuffer)
-//   2. Transfer size must be a multiple of sector size (512)
-//   3. File offset must be sector-aligned (sequential writes satisfy this)
+//   1. Buffer address aligned to sector size (satisfied by AlignedBuffer)
+//   2. Transfer size must be a multiple of sector size
+//   3. File offset must be sector-aligned (tracked manually for overlapped)
 //
-// For regular files we use normal buffered I/O (no alignment needed).
+// For regular files we use normal buffered I/O (no alignment, no overlapped).
 //
-// Performance: NO_BUFFERING + WRITE_THROUGH on USB 3.0 flash gives
-// 20-40 MB/s sustained write. Without it (buffered I/O), Windows
-// cache manager does read-modify-write per sector, yielding ~1.5 MB/s.
-//
-// OpenMode::ReadOnly  — for dd reading from a device (if=\\.\PhysicalDriveN)
-// OpenMode::WriteOnly — for dd writing to a device (of=\\.\PhysicalDriveN)
-// OpenMode::ReadWrite — default, for verify-after-write
+// OpenMode::ReadOnly  — synchronous, for verify (no overlapped)
+// OpenMode::WriteOnly — overlapped async, for raw device writes
+// OpenMode::ReadWrite — overlapped async, for raw device writes + verify-after
 
 use std::io::{Read, Write, Seek, SeekFrom};
 
 /// Default sector size for legacy 512n devices. Used as fallback when
 /// IOCTL_DISK_GET_DRIVE_GEOMETRY fails.
 const DEFAULT_SECTOR_SIZE: usize = 512;
-const BUF_SIZE: usize = 8 * 1024 * 1024; // 8MB read-ahead / write-coalescing buffer
+const BUF_SIZE: usize = 8 * 1024 * 1024; // 8MB per buffer (16MB total for double-buffer)
 
 #[cfg(windows)]
 use crate::win32::AlignedBuffer;
@@ -46,12 +49,30 @@ pub struct WindowsBlockDevice {
     /// Queried via IOCTL_DISK_GET_DRIVE_GEOMETRY on open.
     /// All alignment calculations use this instead of a hardcoded constant.
     sector_size: usize,
-    // Write-coalescing buffer: accumulates small writes into large chunks
-    // before calling WriteFile.  With NO_BUFFERING, all writes must be
-    // sector-aligned, so we round up to sector boundary on flush.
-    write_buf: AlignedBuffer,
-    write_partial_len: usize,
-    // Read-ahead buffer: for sector-aligned reads into non-aligned caller buffers
+    // === Double-buffered async write pipeline (raw devices only) ===
+    //
+    // Two 8MB aligned buffers alternate between "being filled" and "being written".
+    // The OS writes one buffer via async WriteFile while we fill the other.
+    // This eliminates USB bus idle time between writes.
+    //
+    // write_buf_a / write_buf_b: the two alternating buffers
+    // fill_buf_a: true = currently filling A, false = filling B
+    // fill_len: bytes accumulated in the current fill buffer
+    // io_pending: an async WriteFile is in flight (need GetOverlappedResult before reuse)
+    // write_offset: device position for the next write (manual tracking for overlapped)
+    // overlapped: OVERLAPPED struct for async WriteFile
+    // io_event: completion event for async WriteFile
+    // is_overlapped: true if handle opened with FILE_FLAG_OVERLAPPED
+    write_buf_a: AlignedBuffer,
+    write_buf_b: AlignedBuffer,
+    fill_buf_a: bool,
+    fill_len: usize,
+    io_pending: bool,
+    write_offset: u64,
+    overlapped: windows::Win32::System::IO::OVERLAPPED,
+    io_event: windows::Win32::Foundation::HANDLE,
+    is_overlapped: bool,
+    // === Read-ahead buffer (unchanged) ===
     read_buf: AlignedBuffer,
     read_buf_pos: usize,
     read_buf_len: usize,
@@ -61,11 +82,12 @@ pub struct WindowsBlockDevice {
 impl WindowsBlockDevice {
     /// Open a block device with the given mode.
     /// Uses FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH for direct I/O.
-    /// `oflag=sync` is always implied for raw devices.
+    /// For WriteOnly/ReadWrite: also adds FILE_FLAG_OVERLAPPED for async writes.
     pub fn open(device_path: &str, mode: OpenMode, _write_through: bool) -> Result<Self, String> {
         use windows::Win32::Storage::FileSystem::{
             FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
             FILE_ATTRIBUTE_NORMAL, FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH,
+            FILE_FLAG_OVERLAPPED,
         };
 
         let path_wide = crate::win32::to_wide(device_path);
@@ -78,9 +100,13 @@ impl WindowsBlockDevice {
             }
         };
 
-        // NO_BUFFERING + WRITE_THROUGH: bypass cache manager entirely.
-        // This is the key to high-performance raw device I/O on Windows.
-        let flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH;
+        // ReadOnly: synchronous (for verify). WriteOnly/ReadWrite: overlapped (async writes).
+        let use_overlapped = mode != OpenMode::ReadOnly;
+        let flags = if use_overlapped {
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH | FILE_FLAG_OVERLAPPED
+        } else {
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH
+        };
 
         unsafe {
             let handle = windows::Win32::Storage::FileSystem::CreateFileW(
@@ -94,12 +120,29 @@ impl WindowsBlockDevice {
 
             let sector_size = query_sector_size(handle).unwrap_or(DEFAULT_SECTOR_SIZE);
 
+            // Create completion event for async I/O
+            let (io_event, is_overlapped) = if use_overlapped {
+                let event = windows::Win32::System::Threading::CreateEventW(
+                    None, true, false, windows::core::PCWSTR::null(),
+                ).map_err(|e| e.to_string())?;
+                (event, true)
+            } else {
+                (windows::Win32::Foundation::HANDLE::default(), false)
+            };
+
             Ok(WindowsBlockDevice {
                 handle,
                 is_raw_device: true,
                 sector_size,
-                write_buf: AlignedBuffer::new(BUF_SIZE),
-                write_partial_len: 0,
+                write_buf_a: AlignedBuffer::new(BUF_SIZE),
+                write_buf_b: AlignedBuffer::new(BUF_SIZE),
+                fill_buf_a: true,
+                fill_len: 0,
+                io_pending: false,
+                write_offset: 0,
+                overlapped: windows::Win32::System::IO::OVERLAPPED::default(),
+                io_event,
+                is_overlapped,
                 read_buf: AlignedBuffer::new(BUF_SIZE),
                 read_buf_pos: 0,
                 read_buf_len: 0,
@@ -108,7 +151,7 @@ impl WindowsBlockDevice {
     }
 
     /// Open a regular file (not a block device) for writing.
-    /// Uses normal buffered I/O (no NO_BUFFERING) since files don't need sector alignment.
+    /// Uses normal buffered I/O (no NO_BUFFERING, no overlapped).
     ///
     /// `notrunc` — if true, use OPEN_ALWAYS instead of CREATE_ALWAYS (preserve existing data)
     /// `excl`    — if true, use CREATE_NEW (fail if file exists)
@@ -122,13 +165,13 @@ impl WindowsBlockDevice {
         let path_wide = crate::win32::to_wide(file_path);
 
         let disposition = if excl {
-            CREATE_NEW      // fail if exists
+            CREATE_NEW
         } else if nocreat {
-            OPEN_EXISTING    // fail if not exists
+            OPEN_EXISTING
         } else if notrunc {
-            OPEN_ALWAYS      // open or create, don't truncate
+            OPEN_ALWAYS
         } else {
-            CREATE_ALWAYS     // create or truncate (default dd behavior)
+            CREATE_ALWAYS
         };
 
         unsafe {
@@ -145,8 +188,15 @@ impl WindowsBlockDevice {
                 handle,
                 is_raw_device: false,
                 sector_size: DEFAULT_SECTOR_SIZE,
-                write_buf: AlignedBuffer::new(BUF_SIZE),
-                write_partial_len: 0,
+                write_buf_a: AlignedBuffer::new(BUF_SIZE),
+                write_buf_b: AlignedBuffer::new(BUF_SIZE),
+                fill_buf_a: true,
+                fill_len: 0,
+                io_pending: false,
+                write_offset: 0,
+                overlapped: windows::Win32::System::IO::OVERLAPPED::default(),
+                io_event: windows::Win32::Foundation::HANDLE::default(),
+                is_overlapped: false,
                 read_buf: AlignedBuffer::new(BUF_SIZE),
                 read_buf_pos: 0,
                 read_buf_len: 0,
@@ -156,8 +206,6 @@ impl WindowsBlockDevice {
 
     /// Open a regular file for reading with sequential scan hint.
     /// Uses normal buffered I/O (OS cache is beneficial for reads).
-    /// The built-in 8MB read-ahead buffer replaces BufReader, eliminating
-    /// an extra copy layer for file→device dd operations.
     pub fn open_file_read(file_path: &str) -> Result<Self, String> {
         use windows::Win32::Storage::FileSystem::{
             FILE_SHARE_READ, OPEN_EXISTING,
@@ -180,8 +228,15 @@ impl WindowsBlockDevice {
                 handle,
                 is_raw_device: false,
                 sector_size: DEFAULT_SECTOR_SIZE,
-                write_buf: AlignedBuffer::new(BUF_SIZE),
-                write_partial_len: 0,
+                write_buf_a: AlignedBuffer::new(BUF_SIZE),
+                write_buf_b: AlignedBuffer::new(BUF_SIZE),
+                fill_buf_a: true,
+                fill_len: 0,
+                io_pending: false,
+                write_offset: 0,
+                overlapped: windows::Win32::System::IO::OVERLAPPED::default(),
+                io_event: windows::Win32::Foundation::HANDLE::default(),
+                is_overlapped: false,
                 read_buf: AlignedBuffer::new(BUF_SIZE),
                 read_buf_pos: 0,
                 read_buf_len: 0,
@@ -189,32 +244,7 @@ impl WindowsBlockDevice {
         }
     }
 
-    pub fn write_all(&mut self, buf: &[u8]) -> Result<(), String> {
-        // For regular files, write directly without sector alignment
-        if !self.is_raw_device {
-            return Self::raw_write(self.handle, buf);
-        }
-
-        // For raw devices with NO_BUFFERING: accumulate writes into the
-        // aligned write buffer. When it fills up, write it out as a single
-        // large aligned WriteFile call. On flush, pad to sector boundary.
-        let mut pos = 0;
-        while pos < buf.len() {
-            let space = self.write_buf.capacity() - self.write_partial_len;
-            let take = std::cmp::min(space, buf.len() - pos);
-            self.write_buf.buf()[self.write_partial_len..self.write_partial_len + take]
-                .copy_from_slice(&buf[pos..pos + take]);
-            self.write_partial_len += take;
-            pos += take;
-
-            // When buffer is full, flush it
-            if self.write_partial_len >= self.write_buf.capacity() {
-                Self::raw_write(self.handle, self.write_buf.sub(self.write_partial_len))?;
-                self.write_partial_len = 0;
-            }
-        }
-        Ok(())
-    }
+    // ===== Synchronous write path (regular files) =====
 
     fn raw_write(handle: windows::Win32::Foundation::HANDLE, buf: &[u8]) -> Result<(), String> {
         let mut offset = 0;
@@ -226,13 +256,135 @@ impl WindowsBlockDevice {
                 )
             };
             match r {
-                Ok(_) if written == 0 => {
-                    return Err("write returned 0 bytes".to_string());
-                }
+                Ok(_) if written == 0 => return Err("write returned 0 bytes".to_string()),
                 Ok(_) => { offset += written as usize; }
-                Err(e) => {
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(())
+    }
+
+    // ===== Async write path (raw devices with overlapped I/O) =====
+
+    /// Wait for the pending async write to complete (GetOverlappedResult).
+    fn wait_io(&mut self) -> Result<(), String> {
+        if !self.io_pending {
+            return Ok(());
+        }
+        let mut transferred = 0u32;
+        let r = unsafe {
+            windows::Win32::System::IO::GetOverlappedResult(
+                self.handle,
+                &self.overlapped as *const _,
+                &mut transferred as *mut _,
+                true, // bWait = true
+            )
+        };
+        self.io_pending = false;
+        if r.is_err() {
+            return Err(r.unwrap_err().to_string());
+        }
+        Ok(())
+    }
+
+    /// Start an async WriteFile on the current fill buffer.
+    /// If an async write is already in flight, waits for it first.
+    /// After starting, switches to the other buffer for filling.
+    fn start_async_write(&mut self) -> Result<(), String> {
+        // Wait for previous async write to complete before reusing overlapped
+        if self.io_pending {
+            self.wait_io()?;
+        }
+
+        let len = self.fill_len;
+        let ss = self.sector_size;
+        let aligned = ((len + ss - 1) / ss) * ss;
+
+        // Pad tail to sector boundary with zeros
+        if aligned > len {
+            let pad_buf = if self.fill_buf_a { &mut self.write_buf_a } else { &mut self.write_buf_b };
+            for b in &mut pad_buf.buf()[len..aligned] {
+                *b = 0;
+            }
+        }
+
+        // Get buffer data pointer (raw to avoid borrow lifetime issues)
+        let buf_ptr = if self.fill_buf_a {
+            self.write_buf_a.buf().as_ptr()
+        } else {
+            self.write_buf_b.buf().as_ptr()
+        };
+
+        // Set write offset in OVERLAPPED
+        let offset = self.write_offset;
+        self.overlapped.Anonymous.Anonymous.Offset = (offset & 0xFFFFFFFF) as u32;
+        self.overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+        self.overlapped.hEvent = self.io_event;
+
+        // Start async WriteFile
+        let buf_slice = unsafe { std::slice::from_raw_parts(buf_ptr, aligned) };
+        let r = unsafe {
+            windows::Win32::Storage::FileSystem::WriteFile(
+                self.handle,
+                Some(buf_slice),
+                None,
+                Some(&mut self.overlapped as *mut _),
+            )
+        };
+
+        match r {
+            Ok(()) => {
+                // Completed immediately (rare with NO_BUFFERING)
+                self.write_offset += aligned as u64;
+                self.io_pending = false;
+            }
+            Err(e) => {
+                let pending = windows::Win32::Foundation::ERROR_IO_PENDING.to_hresult();
+                if e.code() == pending {
+                    // Async write in progress — will complete via GetOverlappedResult
+                    self.write_offset += aligned as u64;
+                    self.io_pending = true;
+                } else {
                     return Err(e.to_string());
                 }
+            }
+        }
+
+        // Switch to the other buffer for filling
+        self.fill_buf_a = !self.fill_buf_a;
+        self.fill_len = 0;
+
+        Ok(())
+    }
+
+    // ===== Public write API =====
+
+    pub fn write_all(&mut self, buf: &[u8]) -> Result<(), String> {
+        // Regular files: synchronous write, no alignment needed
+        if !self.is_raw_device {
+            return Self::raw_write(self.handle, buf);
+        }
+
+        // Raw devices: double-buffered async write pipeline
+        let mut pos = 0;
+        while pos < buf.len() {
+            let cap = if self.fill_buf_a {
+                self.write_buf_a.capacity()
+            } else {
+                self.write_buf_b.capacity()
+            };
+            let space = cap - self.fill_len;
+            let take = std::cmp::min(space, buf.len() - pos);
+
+            let fill_buf = if self.fill_buf_a { &mut self.write_buf_a } else { &mut self.write_buf_b };
+            fill_buf.buf()[self.fill_len..self.fill_len + take]
+                .copy_from_slice(&buf[pos..pos + take]);
+            self.fill_len += take;
+            pos += take;
+
+            // When fill buffer is full, start async write and switch buffers
+            if self.fill_len >= cap {
+                self.start_async_write()?;
             }
         }
         Ok(())
@@ -240,10 +392,7 @@ impl WindowsBlockDevice {
 
     /// Read up to `buf.len()` bytes (POSIX-style partial read).
     /// Returns the actual number of bytes read (0 at EOF).
-    /// Unlike `read_exact`, this returns partial data at EOF without error.
-    /// This is the correct behavior for std::io::Read::read().
     pub fn read_partial(&mut self, buf: &mut [u8]) -> Result<usize, String> {
-        // Drain read-ahead buffer first
         if self.read_buf_pos < self.read_buf_len {
             let avail = self.read_buf_len - self.read_buf_pos;
             let to_copy = std::cmp::min(avail, buf.len());
@@ -254,7 +403,6 @@ impl WindowsBlockDevice {
             return Ok(to_copy);
         }
 
-        // Read-ahead buffer empty: do one ReadFile
         let read_cap = self.read_buf.capacity();
         let mut n = 0u32;
         let r = unsafe {
@@ -263,12 +411,11 @@ impl WindowsBlockDevice {
             )
         };
         if r.is_err() || n == 0 {
-            return Ok(0); // EOF or error → 0 bytes
+            return Ok(0);
         }
         self.read_buf_pos = 0;
         self.read_buf_len = n as usize;
 
-        // Copy from read_buf to caller's buf
         let to_copy = std::cmp::min(self.read_buf_len, buf.len());
         buf[..to_copy].copy_from_slice(&self.read_buf.buf()[..to_copy]);
         self.read_buf_pos = to_copy;
@@ -276,14 +423,10 @@ impl WindowsBlockDevice {
     }
 
     /// Read exactly `buf.len()` bytes or fail. Used by verify_output.
-    /// For general reads, use `read_partial` (via the Read trait) which
-    /// returns partial data at EOF without error.
     #[allow(dead_code)]
     pub fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), String> {
         let mut filled = 0;
         while filled < buf.len() {
-            // Drain read-ahead buffer first — use copy_from_slice for speed
-            // (the original byte-by-byte loop was a major bottleneck for reads).
             if self.read_buf_pos < self.read_buf_len {
                 let avail = self.read_buf_len - self.read_buf_pos;
                 let to_copy = std::cmp::min(avail, buf.len() - filled);
@@ -295,10 +438,6 @@ impl WindowsBlockDevice {
             }
             if filled == buf.len() { break; }
 
-            // NO_BUFFERING requires the ReadFile buffer address to be
-            // sector-aligned.  The caller's `buf` is a Vec<u8> which does
-            // NOT guarantee 512-byte alignment.  Therefore ALL reads must
-            // go through the aligned read_buf, never directly into `buf`.
             let read_cap = self.read_buf.capacity();
             let mut n = 0u32;
             let r = unsafe {
@@ -319,41 +458,54 @@ impl WindowsBlockDevice {
         self.flush_write_pending()?;
         self.read_buf_pos = 0;
         self.read_buf_len = 0;
-        let r = unsafe {
-            windows::Win32::Storage::FileSystem::SetFilePointerEx(
-                self.handle, pos as i64, None,
-                windows::Win32::Storage::FileSystem::FILE_BEGIN,
-            )
-        };
-        if r.is_err() { Err(format!("Seek to {} failed", pos)) } else { Ok(()) }
+        if self.is_overlapped {
+            self.write_offset = pos;
+        } else {
+            let r = unsafe {
+                windows::Win32::Storage::FileSystem::SetFilePointerEx(
+                    self.handle, pos as i64, None,
+                    windows::Win32::Storage::FileSystem::FILE_BEGIN,
+                )
+            };
+            if r.is_err() { return Err(format!("Seek to {} failed", pos)); }
+        }
+        Ok(())
     }
 
     /// Seek relative to the current position (for conv=sparse: skip NUL blocks).
-    /// Equivalent to lseek(fd, size, SEEK_CUR).
     pub fn seek_relative(&mut self, delta: i64) -> Result<(), String> {
         self.flush_write_pending()?;
         self.read_buf_pos = 0;
         self.read_buf_len = 0;
-        let r = unsafe {
-            windows::Win32::Storage::FileSystem::SetFilePointerEx(
-                self.handle, delta, None,
-                windows::Win32::Storage::FileSystem::FILE_CURRENT,
-            )
-        };
-        if r.is_err() { Err(format!("Relative seek by {} failed", delta)) } else { Ok(()) }
+        if self.is_overlapped {
+            self.write_offset = (self.write_offset as i64 + delta) as u64;
+        } else {
+            let r = unsafe {
+                windows::Win32::Storage::FileSystem::SetFilePointerEx(
+                    self.handle, delta, None,
+                    windows::Win32::Storage::FileSystem::FILE_CURRENT,
+                )
+            };
+            if r.is_err() { return Err(format!("Relative seek by {} failed", delta)); }
+        }
+        Ok(())
     }
 
     /// Get the current file offset.
     #[allow(dead_code)]
     pub fn position(&self) -> Result<u64, String> {
-        let mut pos: i64 = 0;
-        let r = unsafe {
-            windows::Win32::Storage::FileSystem::SetFilePointerEx(
-                self.handle, 0, Some(&mut pos),
-                windows::Win32::Storage::FileSystem::FILE_CURRENT,
-            )
-        };
-        if r.is_err() { Err("Failed to get file position".to_string()) } else { Ok(pos as u64) }
+        if self.is_overlapped {
+            Ok(self.write_offset)
+        } else {
+            let mut pos: i64 = 0;
+            let r = unsafe {
+                windows::Win32::Storage::FileSystem::SetFilePointerEx(
+                    self.handle, 0, Some(&mut pos),
+                    windows::Win32::Storage::FileSystem::FILE_CURRENT,
+                )
+            };
+            if r.is_err() { Err("Failed to get file position".to_string()) } else { Ok(pos as u64) }
+        }
     }
 
     /// Returns true if this is a raw device (NO_BUFFERING active).
@@ -361,37 +513,45 @@ impl WindowsBlockDevice {
         self.is_raw_device
     }
 
-    /// Flush pending write-buffer data to the device/file (without FlushFileBuffers).
-    /// Called internally before seek/read operations that need the OS file
-    /// pointer to be up-to-date with the logical write position.
+    /// Flush pending write-buffer data to the device/file.
+    /// For async (overlapped) devices: writes remaining data, waits for all I/O.
+    /// Called internally before seek/read operations.
     fn flush_write_pending(&mut self) -> Result<(), String> {
-        if self.write_partial_len > 0 {
-            if self.is_raw_device {
+        if self.fill_len > 0 {
+            if self.is_raw_device && self.is_overlapped {
+                // Async path: start async write (which waits for previous, then writes)
+                self.start_async_write()?;
+                // Wait for this final write to complete
+                self.wait_io()?;
+            } else if self.is_raw_device {
+                // Sync raw device path: pad to sector and write
                 let ss = self.sector_size;
-                let aligned = ((self.write_partial_len + ss - 1) / ss) * ss;
-                // Zero-fill the tail sector padding to avoid writing stale/uninitialized
-                // data to the device. AlignedBuffer is no longer zero-initialized.
-                if aligned > self.write_partial_len {
-                    for b in &mut self.write_buf.buf()[self.write_partial_len..aligned] {
-                        *b = 0;
-                    }
+                let aligned = ((self.fill_len + ss - 1) / ss) * ss;
+                if aligned > self.fill_len {
+                    let buf = if self.fill_buf_a { &mut self.write_buf_a } else { &mut self.write_buf_b };
+                    for b in &mut buf.buf()[self.fill_len..aligned] { *b = 0; }
                 }
-                Self::raw_write(self.handle, self.write_buf.sub(aligned))?;
+                let buf = if self.fill_buf_a { self.write_buf_a.sub(aligned) } else { self.write_buf_b.sub(aligned) };
+                Self::raw_write(self.handle, buf)?;
             } else {
-                Self::raw_write(self.handle, self.write_buf.sub(self.write_partial_len))?;
+                // Regular file: write directly
+                let buf = if self.fill_buf_a { self.write_buf_a.sub(self.fill_len) } else { self.write_buf_b.sub(self.fill_len) };
+                Self::raw_write(self.handle, buf)?;
             }
-            self.write_partial_len = 0;
+            self.fill_len = 0;
         }
+
+        // Wait for any pending async write
+        if self.io_pending {
+            self.wait_io()?;
+        }
+
         Ok(())
     }
 
     /// Set the file size to `size` bytes (for conv=sparse on regular files).
-    /// Uses SetEndOfFile, which extends the file with zeros if the current
-    /// position is beyond the existing EOF. This matches GNU dd's behavior
-    /// where sparse-seeked blocks create a sparse file with the correct size.
     pub fn set_file_size(&mut self, size: u64) -> Result<(), String> {
         self.flush_write_pending()?;
-        // Seek to the target size, then SetEndOfFile
         let r = unsafe {
             windows::Win32::Storage::FileSystem::SetFilePointerEx(
                 self.handle, size as i64, None,
@@ -412,9 +572,6 @@ impl WindowsBlockDevice {
 
     pub fn flush(&mut self) -> Result<(), String> {
         self.flush_write_pending()?;
-        // For regular files, flush the OS cache to ensure data is on disk.
-        // For raw devices with NO_BUFFERING, data is already on disk, but
-        // FlushFileBuffers is harmless (and ensures metadata flush).
         unsafe {
             let _ = windows::Win32::Storage::FileSystem::FlushFileBuffers(self.handle);
         }
@@ -423,8 +580,6 @@ impl WindowsBlockDevice {
 }
 
 /// Query physical sector size via IOCTL_DISK_GET_DRIVE_GEOMETRY.
-/// Returns 512 as fallback (works for all legacy devices).
-/// This correctly handles 4Kn (4096-byte sector) advanced format devices.
 #[cfg(windows)]
 fn query_sector_size(handle: windows::Win32::Foundation::HANDLE) -> Option<usize> {
     use windows::Win32::System::IO::DeviceIoControl;
@@ -433,8 +588,8 @@ fn query_sector_size(handle: windows::Win32::Foundation::HANDLE) -> Option<usize
     #[repr(C)]
     #[derive(Default)]
     struct DiskGeometry {
-        cylinders: i64,           // DISK_GEOMETRY.BytesPerSector
-        media_type: u32,          // FixedMedia, RemovableMedia, etc.
+        cylinders: i64,
+        media_type: u32,
         tracks_per_cylinder: u32,
         sectors_per_track: u32,
         bytes_per_sector: u32,
@@ -458,16 +613,13 @@ fn query_sector_size(handle: windows::Win32::Foundation::HANDLE) -> Option<usize
     }
 }
 
-// Implement std::io::Read and Write so the device can be used generically
+// ===== Trait implementations =====
+
 #[cfg(windows)]
 impl Read for WindowsBlockDevice {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        // Flush any pending writes before reading — the write buffer
-        // contains data not yet sent to WriteFile, so the OS file
-        // pointer is behind the logical position.
         self.flush_write_pending()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        // read_partial returns 0 at EOF (correct POSIX semantics)
         self.read_partial(buf)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
     }
@@ -497,21 +649,52 @@ impl Seek for WindowsBlockDevice {
         };
         self.read_buf_pos = 0;
         self.read_buf_len = 0;
-        let mut new_pos: i64 = 0;
-        let r = unsafe {
-            windows::Win32::Storage::FileSystem::SetFilePointerEx(
-                self.handle, distance, Some(&mut new_pos), method,
-            )
-        };
-        if r.is_err() {
-            Err(std::io::Error::new(std::io::ErrorKind::Other, format!("Seek failed")))
+        if self.is_overlapped {
+            // SeekFrom::Start is absolute, Current/End are relative
+            self.write_offset = match pos {
+                SeekFrom::Start(n) => n,
+                SeekFrom::Current(_) => (self.write_offset as i64 + distance) as u64,
+                SeekFrom::End(_) => {
+                    // Seek from end: query file size, add distance.
+                    // For raw devices, GetFileSizeEx may fail; fall back to 0.
+                    let mut file_size: i64 = 0;
+                    let r = unsafe {
+                        windows::Win32::Storage::FileSystem::GetFileSizeEx(
+                            self.handle, &mut file_size as *mut _,
+                        )
+                    };
+                    if r.is_err() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Other, "Seek from end failed"));
+                    }
+                    (file_size + distance) as u64
+                }
+            };
+            Ok(self.write_offset)
         } else {
-            Ok(new_pos as u64)
+            let mut new_pos: i64 = 0;
+            let r = unsafe {
+                windows::Win32::Storage::FileSystem::SetFilePointerEx(
+                    self.handle, distance, Some(&mut new_pos), method,
+                )
+            };
+            if r.is_err() {
+                Err(std::io::Error::new(std::io::ErrorKind::Other, format!("Seek failed")))
+            } else {
+                Ok(new_pos as u64)
+            }
         }
     }
 }
 
 #[cfg(windows)]
 impl Drop for WindowsBlockDevice {
-    fn drop(&mut self) { unsafe { let _ = windows::Win32::Foundation::CloseHandle(self.handle); } }
+    fn drop(&mut self) {
+        // Best-effort flush before closing handle
+        let _ = self.flush_write_pending();
+        if self.is_overlapped && !self.io_event.is_invalid() {
+            unsafe { let _ = windows::Win32::Foundation::CloseHandle(self.io_event); }
+        }
+        unsafe { let _ = windows::Win32::Foundation::CloseHandle(self.handle); }
+    }
 }
