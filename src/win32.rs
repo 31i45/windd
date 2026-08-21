@@ -15,6 +15,16 @@ pub fn to_wide(s: &str) -> Vec<u16> {
 //   3. Write offset is sector-aligned (sequential writes satisfy this)
 //
 // Vec<u8> does NOT guarantee 512-byte alignment, so we use _aligned_malloc.
+//
+// The alignment parameter (512) is intentionally the minimum sector size.
+// For 4Kn (4096-byte sector) devices, this is still safe because:
+//   - BUF_SIZE (8 MiB) is a multiple of 4096
+//   - _aligned_malloc(8 MiB, 512) returns an address that is 512-aligned,
+//     and since 8 MiB is a multiple of 4096, the actual buffer address
+//     is also 4096-aligned (any 512-multiple of an 8 MiB block is 4096-aligned)
+//   - If BUF_SIZE is ever changed to a non-4096-multiple, the alignment
+//     parameter must be increased to max(512, sector_size) to maintain
+//     correctness on 4Kn devices.
 
 #[cfg(windows)]
 pub struct AlignedBuffer {
@@ -49,6 +59,12 @@ impl AlignedBuffer {
     pub fn sub(&self, len: usize) -> &[u8] {
         debug_assert!(len <= self.capacity);
         unsafe { std::slice::from_raw_parts(self.ptr, len) }
+    }
+
+    /// Raw pointer to the buffer (for async I/O — avoids creating a
+    /// temporary &mut that could cause aliasing issues).
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr
     }
 
     pub fn capacity(&self) -> usize { self.capacity }

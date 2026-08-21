@@ -228,6 +228,13 @@ fn parse_size(s: &str) -> Result<u64, String> {
     // Try each suffix from longest to shortest
     for &(suffix, mult) in suffixes {
         if let Some(num_str) = s.strip_suffix(suffix) {
+            // Use integer arithmetic to avoid f64 precision loss for large values.
+            // GNU dd allows fractional sizes like "1.5K" — for those we fall back to f64.
+            if let Ok(n) = num_str.parse::<u64>() {
+                return n.checked_mul(mult)
+                    .ok_or_else(|| format!("size overflow: '{}'", s));
+            }
+            // Fractional input (e.g. "1.5K") — use f64 with precision warning
             let n: f64 = num_str.parse().map_err(|_| format!("invalid number: '{}'", s))?;
             return Ok((n * mult as f64) as u64);
         }
@@ -235,6 +242,16 @@ fn parse_size(s: &str) -> Result<u64, String> {
 
     // No suffix — plain number
     s.parse::<u64>().map_err(|_| format!("invalid number: '{}'", s))
+}
+
+/// Parse a size string and reject zero (used by bs=, ibs=, obs=).
+/// GNU dd prints: "invalid number: 'X': Value too small for this data type"
+fn parse_size_nonzero(val: &str, prog: &str) -> Result<u64, String> {
+    let size = parse_size(val).map_err(|e| format!("{}: {}", prog, e))?;
+    if size == 0 {
+        return Err(format!("{}: invalid number: '{}': Value too small for this data type", prog, val));
+    }
+    Ok(size)
 }
 
 // ===== Count/Skip/Seek: may have 'B' suffix meaning bytes =====
@@ -419,7 +436,11 @@ struct Settings {
     list: bool,
     verify: bool,
     decompress: bool,
-    // Track whether bs= was explicitly set (affects TWOBUFS semantics)
+    // Track whether bs= was explicitly set.
+    // When bs= is set, ibs==obs==bs, and GNU dd uses a single buffer (no TWOBUFS).
+    // When bs= is NOT set, ibs and obs may differ, requiring TWOBUFS (separate
+    // input/output buffers with accumulation).  Some conv= options also force
+    // TWOBUFS regardless of bs=.
     bs_explicit: bool,
 }
 
@@ -606,40 +627,24 @@ fn parse_args(args: Vec<String>, prog: &str) -> Result<Settings, String> {
                 "if" => settings.if_path = Some(val.to_string()),
                 "of" => settings.of_path = Some(val.to_string()),
                 "bs" => {
-                    settings.bs = parse_size(val).map_err(|e| format!("{}: {}", prog, e))?;
-                    if settings.bs == 0 {
-                        return Err(format!("{}: invalid number: '{}': Value too small for this data type", prog, val));
-                    }
+                    settings.bs = parse_size_nonzero(val, prog)?;
                     settings.ibs = settings.bs;
                     settings.obs = settings.bs;
                     settings.bs_explicit = true;
                 }
                 "ibs" => {
-                    if settings.bs_explicit {
-                        // GNU dd: bs= takes precedence, no warning printed
-                        settings.ibs = parse_size(val).map_err(|e| format!("{}: {}", prog, e))?;
-                        if settings.ibs == 0 {
-                            return Err(format!("{}: invalid number: '{}': Value too small for this data type", prog, val));
-                        }
-                    } else {
-                        settings.ibs = parse_size(val).map_err(|e| format!("{}: {}", prog, e))?;
-                        if settings.ibs == 0 {
-                            return Err(format!("{}: invalid number: '{}': Value too small for this data type", prog, val));
-                        }
+                    // GNU dd: bs= takes precedence — when bs= is set, ibs= is
+                    // accepted but the value is stored in bs (already done above).
+                    // Here we store ibs for TWOBUFS logic, but bs= already set
+                    // ibs=bs, so this only updates if bs= was NOT set first.
+                    if !settings.bs_explicit {
+                        settings.ibs = parse_size_nonzero(val, prog)?;
                     }
                 }
                 "obs" => {
-                    if settings.bs_explicit {
-                        // GNU dd: bs= takes precedence, no warning printed
-                        settings.obs = parse_size(val).map_err(|e| format!("{}: {}", prog, e))?;
-                        if settings.obs == 0 {
-                            return Err(format!("{}: invalid number: '{}': Value too small for this data type", prog, val));
-                        }
-                    } else {
-                        settings.obs = parse_size(val).map_err(|e| format!("{}: {}", prog, e))?;
-                        if settings.obs == 0 {
-                            return Err(format!("{}: invalid number: '{}': Value too small for this data type", prog, val));
-                        }
+                    // Same as ibs: bs= takes precedence.
+                    if !settings.bs_explicit {
+                        settings.obs = parse_size_nonzero(val, prog)?;
                     }
                 }
                 "cbs" => {
@@ -937,17 +942,22 @@ impl CopyParams {
         let obs = s.obs as usize;
         let cbs = s.cbs as usize;
 
-        // Determine if we need TWOBUFS (separate input/output buffers)
-        // GNU dd: if bs= is NOT specified, use C_TWOBUFS (aggregate partial reads to obs)
-        let twobufs = !s.bs_explicit
-            || s.conv.contains(&Conv::Ascii)
-            || s.conv.contains(&Conv::Ebcdic)
-            || s.conv.contains(&Conv::Ibm)
-            || s.conv.contains(&Conv::Block)
-            || s.conv.contains(&Conv::Unblock)
-            || s.conv.contains(&Conv::Lcase)
-            || s.conv.contains(&Conv::Ucase)
-            || s.conv.contains(&Conv::Swab);
+        // Determine if we need TWOBUFS (separate input/output buffers).
+        //
+        // GNU dd uses TWOBUFS when:
+        //   1. bs= was NOT explicitly set (ibs and obs may differ, need accumulation)
+        //   2. ANY conv= conversion is active (conversions transform data between
+        //      input and output, requiring separate buffers)
+        //
+        // When bs= IS set and no conv= is active, ibs==obs==bs and a single
+        // buffer suffices (read directly into the write buffer).
+        let bs_unifies_buffers = s.bs_explicit;
+        let conv_active = s.conv.iter().any(|c| matches!(c,
+            Conv::Ascii | Conv::Ebcdic | Conv::Ibm
+            | Conv::Block | Conv::Unblock
+            | Conv::Lcase | Conv::Ucase | Conv::Swab
+        ));
+        let twobufs = !bs_unifies_buffers || conv_active;
 
         // Use the larger of ibs and obs for the buffer when twobufs
         let buf_size = if twobufs { std::cmp::max(ibs, obs) } else { ibs };
@@ -1035,6 +1045,13 @@ fn copy_loop(
     // multiple ibs reads. We keep unprocessed data here between iterations.
     let mut conv_pending: Vec<u8> = Vec::new();
 
+    let mut wctx = WriteContext {
+        output,
+        sparse: p.need_sparse,
+        prog,
+        of_path: of_path_str,
+    };
+
     loop {
         // Check count limit
         if let Some(max) = p.max_blocks {
@@ -1052,7 +1069,7 @@ fn copy_loop(
         // Check for pending signals
         if process_signals(s, stats, prog) {
             // Interrupt received — flush pending writes before exiting.
-            let _ = output.flush();
+            let _ = wctx.output.flush();
             if s.of_path.is_some() && volume::is_device_path(s.of_path.as_ref().unwrap()) {
                 if let Ok((canonical, _, _)) = volume::resolve_device_path(s.of_path.as_ref().unwrap()) {
                     volume::refresh_disk_properties(&canonical);
@@ -1177,7 +1194,7 @@ fn copy_loop(
                     last_emit = i + 1;
                 }
             }
-            conv_pending = conv_pending[last_emit..].to_vec();
+            conv_pending.drain(0..last_emit);
             Cow::Owned(out)
         } else if p.need_unblock {
             conv_pending.extend_from_slice(data);
@@ -1193,7 +1210,7 @@ fn copy_loop(
                 out.push(b'\n');
                 pos += p.cbs;
             }
-            conv_pending = conv_pending[pos..].to_vec();
+            conv_pending.drain(0..pos);
             Cow::Owned(out)
         } else {
             Cow::Borrowed(data)
@@ -1213,10 +1230,7 @@ fn copy_loop(
 
                 while accum_len >= obs {
                     let chunk = &accum_buf[..obs];
-                    write_output_chunk(
-                        output, chunk, p.need_sparse,
-                        &mut stats.bytes_copied, prog, of_path_str,
-                    )?;
+                    wctx.write_chunk(chunk, &mut stats.bytes_copied)?;
                     stats.records_out_full += 1;
                     if accum_len > obs {
                         let leftover = accum_len - obs;
@@ -1232,10 +1246,7 @@ fn copy_loop(
             while src_pos < final_data.len() {
                 let to_write = std::cmp::min(obs, final_data.len() - src_pos);
                 let chunk = &final_data[src_pos..src_pos + to_write];
-                write_output_chunk(
-                    output, chunk, p.need_sparse,
-                    &mut stats.bytes_copied, prog, of_path_str,
-                )?;
+                wctx.write_chunk(chunk, &mut stats.bytes_copied)?;
                 record_output_stats(stats, to_write, obs);
                 src_pos += to_write;
             }
@@ -1246,10 +1257,7 @@ fn copy_loop(
             while written_total < final_data.len() {
                 let to_write = std::cmp::min(write_chunk, final_data.len() - written_total);
                 let chunk = &final_data[written_total..written_total + to_write];
-                write_output_chunk(
-                    output, chunk, p.need_sparse,
-                    &mut stats.bytes_copied, prog, of_path_str,
-                )?;
+                wctx.write_chunk(chunk, &mut stats.bytes_copied)?;
                 written_total += to_write;
             }
             record_output_stats(stats, written_total, obs);
@@ -1290,13 +1298,17 @@ fn flush_remaining(
 ) -> Result<(), String> {
     let obs = p.obs;
 
+    let mut wctx = WriteContext {
+        output,
+        sparse: p.need_sparse,
+        prog,
+        of_path: of_path_str,
+    };
+
     // Handle remaining accumulated data (TWOBUFS partial block at EOF)
     if state.accum_len > 0 {
         let chunk = &state.accum_buf[..state.accum_len];
-        write_output_chunk(
-            output, chunk, p.need_sparse,
-            &mut stats.bytes_copied, prog, of_path_str,
-        )?;
+        wctx.write_chunk(chunk, &mut stats.bytes_copied)?;
         record_output_stats(stats, state.accum_len, obs);
     }
 
@@ -1331,10 +1343,7 @@ fn flush_remaining(
         while written_total < final_data.len() {
             let to_write = std::cmp::min(write_chunk, final_data.len() - written_total);
             let chunk = &final_data[written_total..written_total + to_write];
-            write_output_chunk(
-                output, chunk, p.need_sparse,
-                &mut stats.bytes_copied, prog, of_path_str,
-            )?;
+            wctx.write_chunk(chunk, &mut stats.bytes_copied)?;
             written_total += to_write;
         }
         if !p.twobufs {
@@ -1395,33 +1404,38 @@ fn run_dd(_s: &Settings, _stats: &mut Stats, _prog: &str) -> Result<(), String> 
     Err("windd requires Windows".to_string())
 }
 
-/// Write a chunk to output, handling conv=sparse by seeking past all-NUL blocks.
+/// Write context — bundles error-formatting params for write operations.
+/// `bytes_copied` is passed to `write_chunk` separately to avoid holding
+/// a long-lived mutable borrow that would conflict with other `stats` uses.
 #[cfg(windows)]
-fn write_output_chunk(
-    output: &mut OutputTarget,
-    chunk: &[u8],
+struct WriteContext<'a> {
+    output: &'a mut OutputTarget,
     sparse: bool,
-    bytes_copied: &mut u64,
-    prog: &str,
-    of_path: &str,
-) -> Result<(), String> {
-    if sparse && is_nul(chunk) {
-        // Skip all-NUL block: advance output position by seeking.
-        // OutputTarget::Device supports seek; Stdout does not (falls back to write).
-        if output.try_sparse_seek(chunk.len() as u64) {
+    prog: &'a str,
+    of_path: &'a str,
+}
+
+impl<'a> WriteContext<'a> {
+    /// Write a chunk to output, handling conv=sparse by seeking past all-NUL blocks.
+    fn write_chunk(&mut self, chunk: &[u8], bytes_copied: &mut u64) -> Result<(), String> {
+        if self.sparse && is_nul(chunk) {
+            // Skip all-NUL block: advance output position by seeking.
+            // OutputTarget::Device supports seek; Stdout does not (falls back to write).
+            if self.output.try_sparse_seek(chunk.len() as u64) {
+                *bytes_copied += chunk.len() as u64;
+                return Ok(());
+            }
+            // Stdout or seek failed — write zeros
+            self.output.write_all(chunk)
+                .map_err(|e| format!("{}: writing to '{}': {}", self.prog, self.of_path, e))?;
             *bytes_copied += chunk.len() as u64;
-            return Ok(());
+        } else {
+            self.output.write_all(chunk)
+                .map_err(|e| format!("{}: writing to '{}': {}", self.prog, self.of_path, e))?;
+            *bytes_copied += chunk.len() as u64;
         }
-        // Stdout or seek failed — write zeros
-        output.write_all(chunk)
-            .map_err(|e| format!("{}: writing to '{}': {}", prog, of_path, e))?;
-        *bytes_copied += chunk.len() as u64;
-    } else {
-        output.write_all(chunk)
-            .map_err(|e| format!("{}: writing to '{}': {}", prog, of_path, e))?;
-        *bytes_copied += chunk.len() as u64;
+        Ok(())
     }
-    Ok(())
 }
 
 fn finish_dd(
@@ -1580,17 +1594,9 @@ fn verify_output(s: &Settings) -> Result<(), String> {
     let of_is_device = volume::is_device_path(of_path);
     let (canonical, _, _) = volume::resolve_device_path(of_path)?;
 
-    // Open input reader
-    let mut input: Box<dyn Read> = if s.decompress {
-        let info = detect::detect_format(if_path);
-        let (reader, _tmp) = detect::open_image_reader(if_path, &info.format)
-            .map_err(|e| format!("{}: failed to open '{}': {}", "windd", if_path, e))?;
-        reader
-    } else {
-        let file = detect::open_file_sequential(if_path)
-            .map_err(|e| format!("{}: failed to open '{}': {}", "windd", if_path, e))?;
-        Box::new(std::io::BufReader::with_capacity(8 * 1024 * 1024, file))
-    };
+    // Open input reader — reuse open_input for consistency with the main copy path.
+    let if_name = if_path.as_str();
+    let mut input = open_input(s, "windd", if_name)?;
 
     // Open output device for reading
     let mut target: WindowsBlockDevice = if of_is_device {
@@ -1637,8 +1643,24 @@ fn verify_output(s: &Settings) -> Result<(), String> {
 
 // ===== Utility: check if buffer is all NULs =====
 
+/// Check if a buffer is all zeros, using word-at-a-time comparison
+/// for speed (8× fewer iterations than byte-at-a-time).
 fn is_nul(buf: &[u8]) -> bool {
-    buf.iter().all(|&b| b == 0)
+    // Fast path: check aligned u64 chunks (8 bytes at a time)
+    let mut offset = 0;
+    let word_len = buf.len() / 8;
+    let words = unsafe {
+        std::slice::from_raw_parts(buf.as_ptr() as *const u64, word_len)
+    };
+    for &w in words {
+        if w != 0 { return false; }
+        offset += 8;
+    }
+    // Tail: check remaining bytes (0-7)
+    for &b in &buf[offset..] {
+        if b != 0 { return false; }
+    }
+    true
 }
 
 // ===== Formatting helpers =====

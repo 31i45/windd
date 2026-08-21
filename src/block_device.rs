@@ -63,8 +63,8 @@ pub struct WindowsBlockDevice {
     // overlapped: OVERLAPPED struct for async WriteFile
     // io_event: completion event for async WriteFile
     // is_overlapped: true if handle opened with FILE_FLAG_OVERLAPPED
-    write_buf_a: AlignedBuffer,
-    write_buf_b: AlignedBuffer,
+    write_buf_a: Option<AlignedBuffer>,
+    write_buf_b: Option<AlignedBuffer>,
     fill_buf_a: bool,
     fill_len: usize,
     io_pending: bool,
@@ -134,8 +134,8 @@ impl WindowsBlockDevice {
                 handle,
                 is_raw_device: true,
                 sector_size,
-                write_buf_a: AlignedBuffer::new(BUF_SIZE),
-                write_buf_b: AlignedBuffer::new(BUF_SIZE),
+                write_buf_a: Some(AlignedBuffer::new(BUF_SIZE)),
+                write_buf_b: Some(AlignedBuffer::new(BUF_SIZE)),
                 fill_buf_a: true,
                 fill_len: 0,
                 io_pending: false,
@@ -188,8 +188,8 @@ impl WindowsBlockDevice {
                 handle,
                 is_raw_device: false,
                 sector_size: DEFAULT_SECTOR_SIZE,
-                write_buf_a: AlignedBuffer::new(BUF_SIZE),
-                write_buf_b: AlignedBuffer::new(BUF_SIZE),
+                write_buf_a: None,
+                write_buf_b: None,
                 fill_buf_a: true,
                 fill_len: 0,
                 io_pending: false,
@@ -228,8 +228,8 @@ impl WindowsBlockDevice {
                 handle,
                 is_raw_device: false,
                 sector_size: DEFAULT_SECTOR_SIZE,
-                write_buf_a: AlignedBuffer::new(BUF_SIZE),
-                write_buf_b: AlignedBuffer::new(BUF_SIZE),
+                write_buf_a: None,
+                write_buf_b: None,
                 fill_buf_a: true,
                 fill_len: 0,
                 io_pending: false,
@@ -302,17 +302,18 @@ impl WindowsBlockDevice {
 
         // Pad tail to sector boundary with zeros
         if aligned > len {
-            let pad_buf = if self.fill_buf_a { &mut self.write_buf_a } else { &mut self.write_buf_b };
+            let pad_buf = if self.fill_buf_a { self.write_buf_a.as_mut().unwrap() } else { self.write_buf_b.as_mut().unwrap() };
             for b in &mut pad_buf.buf()[len..aligned] {
                 *b = 0;
             }
         }
 
-        // Get buffer data pointer (raw to avoid borrow lifetime issues)
+        // Get buffer data pointer via as_ptr to avoid aliasing issues
+        // (buf() returns &mut which creates a temporary borrow; as_ptr is &self)
         let buf_ptr = if self.fill_buf_a {
-            self.write_buf_a.buf().as_ptr()
+            self.write_buf_a.as_ref().unwrap().as_ptr()
         } else {
-            self.write_buf_b.buf().as_ptr()
+            self.write_buf_b.as_ref().unwrap().as_ptr()
         };
 
         // Set write offset in OVERLAPPED
@@ -369,14 +370,14 @@ impl WindowsBlockDevice {
         let mut pos = 0;
         while pos < buf.len() {
             let cap = if self.fill_buf_a {
-                self.write_buf_a.capacity()
+                self.write_buf_a.as_ref().unwrap().capacity()
             } else {
-                self.write_buf_b.capacity()
+                self.write_buf_b.as_ref().unwrap().capacity()
             };
             let space = cap - self.fill_len;
             let take = std::cmp::min(space, buf.len() - pos);
 
-            let fill_buf = if self.fill_buf_a { &mut self.write_buf_a } else { &mut self.write_buf_b };
+            let fill_buf = if self.fill_buf_a { self.write_buf_a.as_mut().unwrap() } else { self.write_buf_b.as_mut().unwrap() };
             fill_buf.buf()[self.fill_len..self.fill_len + take]
                 .copy_from_slice(&buf[pos..pos + take]);
             self.fill_len += take;
@@ -528,15 +529,16 @@ impl WindowsBlockDevice {
                 let ss = self.sector_size;
                 let aligned = ((self.fill_len + ss - 1) / ss) * ss;
                 if aligned > self.fill_len {
-                    let buf = if self.fill_buf_a { &mut self.write_buf_a } else { &mut self.write_buf_b };
+                    let buf = if self.fill_buf_a { self.write_buf_a.as_mut().unwrap() } else { self.write_buf_b.as_mut().unwrap() };
                     for b in &mut buf.buf()[self.fill_len..aligned] { *b = 0; }
                 }
-                let buf = if self.fill_buf_a { self.write_buf_a.sub(aligned) } else { self.write_buf_b.sub(aligned) };
+                let buf = if self.fill_buf_a { self.write_buf_a.as_ref().unwrap().sub(aligned) } else { self.write_buf_b.as_ref().unwrap().sub(aligned) };
                 Self::raw_write(self.handle, buf)?;
             } else {
-                // Regular file: write directly
-                let buf = if self.fill_buf_a { self.write_buf_a.sub(self.fill_len) } else { self.write_buf_b.sub(self.fill_len) };
-                Self::raw_write(self.handle, buf)?;
+                // Regular file: write_buf_a/b are None — this path is unreachable
+                // because write_all() for regular files calls raw_write directly
+                // without filling the buffer. Guard with unreachable for safety.
+                unreachable!("flush_write_pending called for regular file with fill_len > 0");
             }
             self.fill_len = 0;
         }

@@ -169,7 +169,7 @@ pub fn refresh_disk_properties(physical_drive: &str) {
     };
     use windows::Win32::System::IO::DeviceIoControl;
 
-    const IOCTL_DISK_UPDATE_PROPERTIES: u32 = 0x0007C028;
+    use windows::Win32::System::Ioctl::IOCTL_DISK_UPDATE_PROPERTIES;
     let path_wide = crate::win32::to_wide(physical_drive);
 
     unsafe {
@@ -201,7 +201,7 @@ fn query_volume_disk_index(volume_path: &str) -> Result<u32, String> {
     };
     use windows::Win32::System::IO::DeviceIoControl;
 
-    const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x00560000;
+    use windows::Win32::Storage::FileSystem::IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS;
     let path_wide = crate::win32::to_wide(volume_path);
 
     unsafe {

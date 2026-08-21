@@ -61,10 +61,15 @@ pub fn open_image_reader(
             let tf = open_file_sequential(temp_path.to_str().unwrap_or(""))?;
             Ok((Box::new(tf), Some(temp_path)))
         }
-        "xz" | "bz2" => {
-            let temp_path = decompress_via_shell(path, format)?;
-            let tf = open_file_sequential(temp_path.to_str().unwrap_or(""))?;
-            Ok((Box::new(tf), Some(temp_path)))
+        "xz" => {
+            let file = File::open(path).map_err(|e| format!("Cannot open image file: {}", e))?;
+            let decoder = xz2::read::XzDecoder::new(file);
+            Ok((Box::new(std::io::BufReader::with_capacity(BUF_SIZE, decoder)), None))
+        }
+        "bz2" => {
+            let file = File::open(path).map_err(|e| format!("Cannot open image file: {}", e))?;
+            let decoder = bzip2::read::BzDecoder::new(file);
+            Ok((Box::new(std::io::BufReader::with_capacity(BUF_SIZE, decoder)), None))
         }
         _ => {
             let file = open_file_sequential(path)?;
@@ -99,42 +104,6 @@ pub fn open_file_sequential(path: &str) -> Result<File, String> {
 #[cfg(not(windows))]
 pub fn open_file_sequential(path: &str) -> Result<File, String> {
     File::open(path).map_err(|e| e.to_string())
-}
-
-// ===== Shell decompression =====
-
-fn run_decompress_pipeline(cmd: &str, args: &[&str], output_path: &std::path::Path) -> Result<bool, String> {
-    let mut child = match std::process::Command::new(cmd)
-        .args(args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(_) => return Ok(false),
-    };
-    let mut stdout = child.stdout.take().unwrap();
-    let mut out = File::create(output_path).map_err(|e| format!("Temp file: {}", e))?;
-    let ok = std::io::copy(&mut stdout, &mut out).is_ok()
-        && child.wait().map(|s| s.success()).unwrap_or(false);
-    if !ok { let _ = child.kill(); }
-    Ok(ok)
-}
-
-fn decompress_via_shell(path: &str, ext: &str) -> Result<std::path::PathBuf, String> {
-    let output_path = std::env::temp_dir().join(format!("windd_{}.img", std::process::id()));
-    let (cmd, args): (&str, Vec<&str>) = match ext {
-        "xz" => ("xz", vec!["-dc", path]),
-        "bz2" => ("bzip2", vec!["-dc", path]),
-        _ => return Err(format!("Unsupported: {}", ext)),
-    };
-    if run_decompress_pipeline(cmd, &args, &output_path)? {
-        return Ok(output_path);
-    }
-    if ext == "xz" && run_decompress_pipeline("7z", &["e", "-y", "-so", path], &output_path)? {
-        return Ok(output_path);
-    }
-    Err(format!("Cannot decompress .{}: install {} (or 7z for xz)", ext, cmd))
 }
 
 fn extract_zip_first_entry(zip_path: &str) -> Result<std::path::PathBuf, String> {

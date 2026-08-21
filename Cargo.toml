@@ -17,7 +17,9 @@ path = "src/setup.rs"
 
 [dependencies]
 flate2 = "1.1"
-zip = { version = "0.6", default-features = false, features = ["deflate"] }
+zip = { version = "8", default-features = false, features = ["deflate"] }
+xz2 = "0.1"
+bzip2 = "0.5"
 
 # Windows-specific dependencies
 [target.'cfg(windows)'.dependencies]
