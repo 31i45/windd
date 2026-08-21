@@ -86,23 +86,15 @@ impl OutputTarget {
 
 #[allow(dead_code)]
 fn prog_name_static() -> &'static str {
-    static mut NAME: Option<&'static str> = None;
-    static INIT: std::sync::Once = std::sync::Once::new();
-    unsafe {
-        INIT.call_once(|| {
-            let exe = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
-                .unwrap_or_default();
-            let n: &'static str = if exe == "dd.exe" || exe == "dd" {
-                "dd"
-            } else {
-                "windd"
-            };
-            NAME = Some(n);
-        });
-        NAME.unwrap_or("windd")
-    }
+    use std::sync::OnceLock;
+    static NAME: OnceLock<&'static str> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+            .unwrap_or_default();
+        if exe == "dd.exe" || exe == "dd" { "dd" } else { "windd" }
+    })
 }
 
 // ===== Console UTF-8 setup (Windows) =====
@@ -137,19 +129,20 @@ fn setup_console_utf8() {}
 // CTRL_BREAK_EVENT. On Ctrl+C, we print stats then exit; on Ctrl+Break,
 // we print stats and continue (matching GNU dd's SIGUSR1 behavior).
 
-static MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static mut INTERRUPT_SIGNAL: i32 = 0;
-static mut INFO_SIGNAL_COUNT: i32 = 0;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+static INTERRUPT_SIGNAL: AtomicI32 = AtomicI32::new(0);
+static INFO_SIGNAL_COUNT: AtomicI32 = AtomicI32::new(0);
 
 extern "system" fn console_ctrl_handler(ctrl_type: u32) -> windows::Win32::Foundation::BOOL {
     match ctrl_type {
         0 => { // CTRL_C_EVENT
-            unsafe { INTERRUPT_SIGNAL = 1; }
+            INTERRUPT_SIGNAL.store(1, Ordering::Relaxed);
             // Prevent the default "terminate process" behavior
             windows::Win32::Foundation::TRUE
         }
         1 => { // CTRL_BREAK_EVENT — treat as SIGUSR1 (print stats, continue)
-            unsafe { INFO_SIGNAL_COUNT += 1; }
+            INFO_SIGNAL_COUNT.fetch_add(1, Ordering::Relaxed);
             windows::Win32::Foundation::TRUE
         }
         _ => windows::Win32::Foundation::FALSE,
@@ -169,24 +162,14 @@ fn install_signal_handlers() {}
 
 fn process_signals(s: &Settings, stats: &mut Stats, prog: &str) -> bool {
     // Returns true if we should exit (interrupt received)
-    let _guard = MUTEX.lock().unwrap();
-    unsafe {
-        let interrupt = INTERRUPT_SIGNAL;
-        let infos = INFO_SIGNAL_COUNT;
-        if infos > 0 {
-            INFO_SIGNAL_COUNT = 0;
-        }
-        drop(_guard);
+    let interrupt = INTERRUPT_SIGNAL.load(Ordering::Relaxed);
+    let infos = INFO_SIGNAL_COUNT.swap(0, Ordering::Relaxed);
 
-        if infos > 0 || interrupt > 0 {
-            print_stats(s, stats, prog, true);
-        }
-
-        if interrupt > 0 {
-            return true;
-        }
+    if infos > 0 || interrupt > 0 {
+        print_stats(s, stats, prog, true);
     }
-    false
+
+    interrupt > 0
 }
 
 // ===== Byte size suffix parser (GNU dd compatible) =====
@@ -752,31 +735,52 @@ fn main() {
     }
 }
 
-// ===== dd core copy logic =====
+// ===== dd core copy logic — refactored into orchestration + sub-functions =====
+//
+// The original run_dd() was 540 lines, mixing input opening, skip, output
+// opening, the copy loop, EOF flush, and finish.  It violated every book's
+// function-size guideline ("functions should do one thing" — Clean Code;
+// "deep modules, shallow interfaces" — Philosophy of Software Design).
+//
+// Refactored structure:
+//   run_dd()          — thin orchestrator (open → skip → open → copy → flush → finish)
+//   open_input()      — open input source (file / compressed / stdin)
+//   skip_input()      — discard skip_bytes from input
+//   compute_seek_bytes() — calculate output seek offset
+//   open_output()     — open output target (device / file / stdout) + volume locks
+//   CopyParams        — precomputed loop parameters (from Settings, computed once)
+//   record_output_stats() — unified full/partial record counting (was duplicated 4×)
+//   copy_loop()       — main read-convert-write loop
+//   flush_remaining() — flush accumulated/pending data at EOF
+//   finish_dd()        — flush, refresh, stats, verify (unchanged)
 
-fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
-    // --- Open input ---
-    let if_name = s.if_path.as_deref().unwrap_or("standard input");
-    let mut input: Box<dyn Read> = if let Some(ref if_path) = s.if_path {
+// ===== Input opening =====
+
+/// Open the input source: file, compressed file, or stdin.
+fn open_input(s: &Settings, prog: &str, _if_name: &str) -> Result<Box<dyn Read>, String> {
+    if let Some(ref if_path) = s.if_path {
         if s.decompress {
             let info = detect::detect_format(if_path);
             let (reader, _tmp) = detect::open_image_reader(if_path, &info.format)
                 .map_err(|e| format!("{}: failed to open '{}': {}", prog, if_path, e))?;
-            reader
+            Ok(reader)
         } else {
             // Regular file — use sequential read with BufReader for
             // small block sizes.  Without BufReader, bs=512 means one
             // syscall per read() call (millions of calls for a 4GB ISO).
             let file = detect::open_file_sequential(if_path)
                 .map_err(|e| format!("{}: failed to open '{}': {}", prog, if_path, e))?;
-            Box::new(std::io::BufReader::with_capacity(8 * 1024 * 1024, file))
+            Ok(Box::new(std::io::BufReader::with_capacity(8 * 1024 * 1024, file)))
         }
     } else {
-        Box::new(std::io::stdin())
-    };
+        Ok(Box::new(std::io::stdin()))
+    }
+}
 
-    // --- Skip input blocks ---
-    // iflag=skip_bytes: skip value is in bytes, not blocks
+// ===== Input skip =====
+
+/// Skip `skip_bytes` bytes from the input ( honoring conv=noerror ).
+fn skip_input(s: &Settings, input: &mut Box<dyn Read>, prog: &str, if_name: &str) -> Result<(), String> {
     let skip_is_bytes = s.iflag.contains(&IoFlag::SkipBytes);
     let skip_bytes: u64 = match s.skip {
         Some(Count::Bytes(b)) => b,
@@ -801,68 +805,41 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
             }
         }
     }
+    Ok(())
+}
 
-    // --- Open output ---
-    let of_is_device = s.of_path.as_ref().map(|p| volume::is_device_path(p)).unwrap_or(false);
-    let oflag_write_through = s.oflag.contains(&IoFlag::Dsync)
-        || s.oflag.contains(&IoFlag::Sync)
-        || s.conv.contains(&Conv::Fsync)
-        || s.conv.contains(&Conv::Fdatasync);
-    let oflag_append = s.oflag.contains(&IoFlag::Append);
+// ===== Output seek computation =====
 
-    // --- Seek output blocks (computed early so we can seek before boxing) ---
-    // oflag=seek_bytes: seek value is in bytes, not blocks
+/// Compute output seek offset in bytes.
+fn compute_seek_bytes(s: &Settings) -> u64 {
     let seek_is_bytes = s.oflag.contains(&IoFlag::SeekBytes);
-    let seek_bytes: u64 = match s.seek {
+    match s.seek {
         Some(Count::Bytes(b)) => b,
         Some(Count::Blocks(n)) if seek_is_bytes => n,
         Some(Count::Blocks(n)) => n * s.obs,
         None => 0,
-    };
+    }
+}
 
-    // Determine if we need TWOBUFS (separate input/output buffers)
-    // GNU dd: if bs= is NOT specified, use C_TWOBUFS (aggregate partial reads to obs)
-    let twobufs = !s.bs_explicit
-        || s.conv.contains(&Conv::Ascii)
-        || s.conv.contains(&Conv::Ebcdic)
-        || s.conv.contains(&Conv::Ibm)
-        || s.conv.contains(&Conv::Block)
-        || s.conv.contains(&Conv::Unblock)
-        || s.conv.contains(&Conv::Lcase)
-        || s.conv.contains(&Conv::Ucase)
-        || s.conv.contains(&Conv::Swab);
+// ===== Output opening =====
 
-    let need_sparse = s.conv.contains(&Conv::Sparse);
-    let need_char_conv = s.conv.contains(&Conv::Ascii)
-        || s.conv.contains(&Conv::Ebcdic)
-        || s.conv.contains(&Conv::Ibm);
-    let need_block = s.conv.contains(&Conv::Block);
-    let need_unblock = s.conv.contains(&Conv::Unblock);
-
-    let fullblock = s.iflag.contains(&IoFlag::Fullblock);
-
-    // We need to hold volume lock guards alive for the entire duration of the
-    // write.  Since the guards must outlive the `output` handle, we declare
-    // them here and assign inside the if-block.  On non-Windows this is just
-    // an empty Vec<()>.
-    #[cfg(windows)]
-    #[allow(unused_assignments)]
-    let _vol_guards: Vec<volume::VolumeLockGuard>;
-    #[cfg(not(windows))]
-    #[allow(unused_assignments)]
-    let _vol_guards: Vec<()>;
-
-    #[cfg(windows)]
-    let mut output: OutputTarget = if let Some(ref of_path) = s.of_path {
+/// Open the output target (device, file, or stdout).
+/// Returns (OutputTarget, volume_lock_guards) — guards must stay alive
+/// for the entire write duration to prevent Windows from remounting volumes.
+#[cfg(windows)]
+fn open_output(
+    s: &Settings,
+    of_is_device: bool,
+    seek_bytes: u64,
+    oflag_write_through: bool,
+    oflag_append: bool,
+    prog: &str,
+) -> Result<(OutputTarget, Vec<volume::VolumeLockGuard>), String> {
+    if let Some(ref of_path) = s.of_path {
         if of_is_device {
-            // Resolve device path (e.g. "E:" → "\\.\PhysicalDriveN")
             let (canonical, disk_idx, is_physical) = volume::resolve_device_path(of_path)?;
-
             if is_physical {
                 // Lock + dismount all volumes on the target disk before writing.
-                // Dismount is required: without it, writing the first block
-                // overwrites the partition table, and Windows auto-removes the
-                // volume, causing subsequent writes to fail with ACCESS_DENIED.
                 let mountpoints: Vec<String> = if let Some(_idx) = disk_idx {
                     match drive::list_drives() {
                         Ok(drives) => drives.iter()
@@ -874,9 +851,7 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
                 } else {
                     Vec::new()
                 };
-
-                _vol_guards = volume::prepare_disk_for_write(&canonical, &mountpoints)?;
-
+                let guards = volume::prepare_disk_for_write(&canonical, &mountpoints)?;
                 let mode = OpenMode::ReadWrite; // need read for verify
                 let mut dev = WindowsBlockDevice::open(&canonical, mode, oflag_write_through)
                     .map_err(|e| format!("{}: failed to open '{}': {}", prog, of_path, e))?;
@@ -884,63 +859,157 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
                     dev.seek(seek_bytes)
                         .map_err(|e| format!("{}: failed to seek '{}': {}", prog, of_path, e))?;
                 }
-                OutputTarget::Device(dev)
+                Ok((OutputTarget::Device(dev), guards))
             } else {
                 // Volume-level write (e.g. "\\.\E:" — a specific partition volume)
-                // Lock + dismount the volume before writing.
-                _vol_guards = volume::prepare_volume_for_write(&canonical)?;
+                let guards = volume::prepare_volume_for_write(&canonical)?;
                 let mut dev = WindowsBlockDevice::open(&canonical, OpenMode::WriteOnly, oflag_write_through)
                     .map_err(|e| format!("{}: failed to open '{}': {}", prog, of_path, e))?;
                 if seek_bytes > 0 {
                     dev.seek(seek_bytes)
                         .map_err(|e| format!("{}: failed to seek '{}': {}", prog, of_path, e))?;
                 }
-                OutputTarget::Device(dev)
+                Ok((OutputTarget::Device(dev), guards))
             }
         } else {
             // Regular file output
-            { _vol_guards = Vec::new(); }
             let notrunc = s.conv.contains(&Conv::Notrunc) || oflag_append;
             let excl = s.conv.contains(&Conv::Excl);
             let nocreat = s.conv.contains(&Conv::Nocreat);
             let mut dev = WindowsBlockDevice::open_file_write_opts(of_path, notrunc, excl, nocreat)
                 .map_err(|e| format!("{}: failed to open '{}': {}", prog, of_path, e))?;
             if oflag_append {
-                // Seek to end for append mode
                 use std::io::Seek;
                 Seek::seek(&mut dev, SeekFrom::End(0)).ok();
             } else if seek_bytes > 0 {
                 dev.seek(seek_bytes)
                     .map_err(|e| format!("{}: failed to seek '{}': {}", prog, of_path, e))?;
             }
-            OutputTarget::Device(dev)
+            Ok((OutputTarget::Device(dev), Vec::new()))
         }
     } else {
-        { _vol_guards = Vec::new(); }
-        OutputTarget::Stdout(std::io::stdout())
-    };
+        Ok((OutputTarget::Stdout(std::io::stdout()), Vec::new()))
+    }
+}
 
-    // --- Main copy loop ---
-    let ibs = s.ibs as usize;
-    let obs = s.obs as usize;
-    let cbs = s.cbs as usize;
-    let has_conv = !s.conv.is_empty();
-    let need_swap = s.conv.contains(&Conv::Swab);
-    let need_lcase = s.conv.contains(&Conv::Lcase);
-    let need_ucase = s.conv.contains(&Conv::Ucase);
-    let need_sync = s.conv.contains(&Conv::Sync);
-    let need_noerror = s.conv.contains(&Conv::NoError);
-    let of_path_str = s.of_path.as_deref().unwrap_or("stdout");
+// ===== Copy parameters (computed once from Settings) =====
 
-    // Use the larger of ibs and obs for the buffer when twobufs
-    // Otherwise use ibs (= obs = bs)
-    let buf_size = if twobufs { std::cmp::max(ibs, obs) } else { ibs };
-    let mut read_buf = vec![0u8; buf_size];
-    let mut conv_buf = vec![0u8; buf_size]; // buffer for conv output
+struct CopyParams {
+    ibs: usize,
+    obs: usize,
+    cbs: usize,
+    twobufs: bool,
+    has_conv: bool,
+    need_swap: bool,
+    need_lcase: bool,
+    need_ucase: bool,
+    need_sync: bool,
+    need_noerror: bool,
+    need_char_conv: bool,
+    need_block: bool,
+    need_unblock: bool,
+    need_sparse: bool,
+    fullblock: bool,
+    max_blocks: Option<u64>,
+    max_bytes: Option<u64>,
+    buf_size: usize,
+    progress_interval: std::time::Duration,
+}
+
+impl CopyParams {
+    fn from_settings(s: &Settings) -> Self {
+        let ibs = s.ibs as usize;
+        let obs = s.obs as usize;
+        let cbs = s.cbs as usize;
+
+        // Determine if we need TWOBUFS (separate input/output buffers)
+        // GNU dd: if bs= is NOT specified, use C_TWOBUFS (aggregate partial reads to obs)
+        let twobufs = !s.bs_explicit
+            || s.conv.contains(&Conv::Ascii)
+            || s.conv.contains(&Conv::Ebcdic)
+            || s.conv.contains(&Conv::Ibm)
+            || s.conv.contains(&Conv::Block)
+            || s.conv.contains(&Conv::Unblock)
+            || s.conv.contains(&Conv::Lcase)
+            || s.conv.contains(&Conv::Ucase)
+            || s.conv.contains(&Conv::Swab);
+
+        // Use the larger of ibs and obs for the buffer when twobufs
+        let buf_size = if twobufs { std::cmp::max(ibs, obs) } else { ibs };
+
+        // Count limit
+        let count_is_bytes = s.iflag.contains(&IoFlag::CountBytes);
+        let max_blocks: Option<u64> = match s.count {
+            Some(Count::Bytes(b)) => Some((b + s.ibs - 1) / s.ibs), // round up
+            Some(Count::Blocks(n)) if count_is_bytes => Some((n + s.ibs - 1) / s.ibs),
+            Some(Count::Blocks(n)) => Some(n),
+            None => None,
+        };
+        let max_bytes: Option<u64> = match s.count {
+            Some(Count::Bytes(b)) => Some(b),
+            Some(Count::Blocks(n)) if count_is_bytes => Some(n),
+            Some(Count::Blocks(n)) => Some(n * s.ibs),
+            None => None,
+        };
+
+        CopyParams {
+            ibs,
+            obs,
+            cbs,
+            twobufs,
+            has_conv: !s.conv.is_empty(),
+            need_swap: s.conv.contains(&Conv::Swab),
+            need_lcase: s.conv.contains(&Conv::Lcase),
+            need_ucase: s.conv.contains(&Conv::Ucase),
+            need_sync: s.conv.contains(&Conv::Sync),
+            need_noerror: s.conv.contains(&Conv::NoError),
+            need_char_conv: s.conv.contains(&Conv::Ascii)
+                || s.conv.contains(&Conv::Ebcdic)
+                || s.conv.contains(&Conv::Ibm),
+            need_block: s.conv.contains(&Conv::Block),
+            need_unblock: s.conv.contains(&Conv::Unblock),
+            need_sparse: s.conv.contains(&Conv::Sparse),
+            fullblock: s.iflag.contains(&IoFlag::Fullblock),
+            max_blocks,
+            max_bytes,
+            buf_size,
+            progress_interval: std::time::Duration::from_millis(1000), // GNU dd: 1 second
+        }
+    }
+}
+
+// ===== Statistics helper (unified — was duplicated 4× in original) =====
+
+/// Record output statistics: full vs partial block.
+fn record_output_stats(stats: &mut Stats, written: usize, obs: usize) {
+    if written == obs {
+        stats.records_out_full += 1;
+    } else {
+        stats.records_out_partial += 1;
+    }
+}
+
+// ===== Main copy loop =====
+
+#[cfg(windows)]
+fn copy_loop(
+    s: &Settings,
+    p: &CopyParams,
+    stats: &mut Stats,
+    prog: &str,
+    input: &mut Box<dyn Read>,
+    output: &mut OutputTarget,
+    if_name: &str,
+    of_path_str: &str,
+) -> Result<CopyLoopState, String> {
+    let ibs = p.ibs;
+    let obs = p.obs;
+
+    let mut read_buf = vec![0u8; p.buf_size];
+    let mut conv_buf = vec![0u8; p.buf_size];
 
     // TWOBUFS: accumulation buffer for ibs<obs case
-    // When twobufs and ibs != obs, we accumulate input to obs-sized output blocks
-    let mut accum_buf: Vec<u8> = if twobufs && ibs != obs {
+    let mut accum_buf: Vec<u8> = if p.twobufs && ibs != obs {
         vec![0u8; obs]
     } else {
         Vec::new()
@@ -951,32 +1020,14 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
     // multiple ibs reads. We keep unprocessed data here between iterations.
     let mut conv_pending: Vec<u8> = Vec::new();
 
-    let progress_interval = std::time::Duration::from_millis(1000); // GNU dd: 1 second
-
-    // Count limit
-    // iflag=count_bytes: count value is in bytes, not blocks
-    let count_is_bytes = s.iflag.contains(&IoFlag::CountBytes);
-    let max_blocks: Option<u64> = match s.count {
-        Some(Count::Bytes(b)) => Some((b + s.ibs - 1) / s.ibs), // round up
-        Some(Count::Blocks(n)) if count_is_bytes => Some((n + s.ibs - 1) / s.ibs),
-        Some(Count::Blocks(n)) => Some(n),
-        None => None,
-    };
-    let max_bytes: Option<u64> = match s.count {
-        Some(Count::Bytes(b)) => Some(b),
-        Some(Count::Blocks(n)) if count_is_bytes => Some(n),
-        Some(Count::Blocks(n)) => Some(n * s.ibs),
-        None => None,
-    };
-
     loop {
         // Check count limit
-        if let Some(max) = max_blocks {
+        if let Some(max) = p.max_blocks {
             if stats.blocks_copied >= max { break; }
         }
 
         // Read one input block
-        let target_read = if let Some(max) = max_bytes {
+        let target_read = if let Some(max) = p.max_bytes {
             std::cmp::min(ibs, (max - stats.bytes_copied) as usize) as usize
         } else {
             ibs
@@ -986,20 +1037,16 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
         // Check for pending signals
         if process_signals(s, stats, prog) {
             // Interrupt received — flush pending writes before exiting.
-            // Without this, data in the 4MB write-coalescing buffer is lost.
             let _ = output.flush();
-            // Refresh partition table for block devices
-            if of_is_device {
-                if let Some(ref of_path) = s.of_path {
-                    if let Ok((canonical, _, _)) = volume::resolve_device_path(of_path) {
-                        volume::refresh_disk_properties(&canonical);
-                    }
+            if s.of_path.is_some() && volume::is_device_path(s.of_path.as_ref().unwrap()) {
+                if let Ok((canonical, _, _)) = volume::resolve_device_path(s.of_path.as_ref().unwrap()) {
+                    volume::refresh_disk_properties(&canonical);
                 }
             }
             std::process::exit(1);
         }
 
-        let n_read = if fullblock {
+        let n_read = if p.fullblock {
             // iflag=fullblock: accumulate full blocks
             let mut total = 0;
             loop {
@@ -1009,9 +1056,9 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
                         total += n;
                         if total >= target_read { break; }
                     }
-                    Err(e) if need_noerror => {
+                    Err(e) if p.need_noerror => {
                         eprintln!("{}: error reading '{}': {}", prog, if_name, e);
-                        if need_sync {
+                        if p.need_sync {
                             for b in &mut read_buf[total..target_read] { *b = 0; }
                             total = target_read;
                         }
@@ -1024,14 +1071,11 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
         } else {
             loop {
                 match input.read(&mut read_buf[..target_read]) {
-                    Ok(0) => {
-                        // EOF — break with 0 to signal EOF
-                        break 0usize;
-                    }
+                    Ok(0) => break 0usize,
                     Ok(n) => break n,
-                    Err(e) if need_noerror => {
+                    Err(e) if p.need_noerror => {
                         eprintln!("{}: error reading '{}': {}", prog, if_name, e);
-                        if need_sync {
+                        if p.need_sync {
                             for b in &mut read_buf[..target_read] { *b = 0; }
                             break target_read;
                         }
@@ -1043,7 +1087,7 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
         };
 
         if n_read == 0 {
-            // EOF (from fullblock path) — break to flush accumulated data
+            // EOF — break to flush accumulated data
             break;
         }
 
@@ -1055,12 +1099,8 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
         }
 
         // sync: pad to ibs with NULs (or spaces if block/unblock)
-        let effective_len = if need_sync && n_read < ibs {
-            let pad_byte = if need_block || need_unblock {
-                b' ' // space
-            } else {
-                0u8 // NUL
-            };
+        let effective_len = if p.need_sync && n_read < ibs {
+            let pad_byte = if p.need_block || p.need_unblock { b' ' } else { 0u8 };
             for b in &mut read_buf[n_read..ibs] { *b = pad_byte; }
             ibs
         } else {
@@ -1068,17 +1108,17 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
         };
 
         // Apply conv conversions (except block/unblock which is handled separately)
-        let data: &[u8] = if has_conv {
+        let data: &[u8] = if p.has_conv {
             conv_buf[..effective_len].copy_from_slice(&read_buf[..effective_len]);
             let data = &mut conv_buf[..effective_len];
 
-            if need_swap {
+            if p.need_swap {
                 let len = data.len() & !1; // even pairs only
                 for i in (0..len).step_by(2) {
                     data.swap(i, i + 1);
                 }
             }
-            if need_char_conv {
+            if p.need_char_conv {
                 let table = if s.conv.contains(&Conv::Ascii) {
                     &conv_tables::EBCDIC_TO_ASCII
                 } else if s.conv.contains(&Conv::Ebcdic) {
@@ -1090,12 +1130,12 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
                     *b = table[*b as usize];
                 }
             }
-            if need_lcase {
+            if p.need_lcase {
                 for b in data.iter_mut() {
                     *b = b.to_ascii_lowercase();
                 }
             }
-            if need_ucase {
+            if p.need_ucase {
                 for b in data.iter_mut() {
                     *b = b.to_ascii_uppercase();
                 }
@@ -1106,47 +1146,38 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
         };
 
         // --- Handle conv=block / conv=unblock ---
-        // GNU dd uses a persistent conversion buffer: records can span
-        // multiple ibs reads. We accumulate unprocessed data in conv_pending
-        // and only emit complete records (block) or cbs-sized chunks (unblock).
-        let final_data: Cow<[u8]> = if need_block {
-            // Append new data to pending buffer
+        let final_data: Cow<[u8]> = if p.need_block {
             conv_pending.extend_from_slice(data);
-            // Process complete records (delimited by \n)
             let mut out = Vec::with_capacity(conv_pending.len());
             let mut last_emit = 0;
             for i in 0..conv_pending.len() {
                 if conv_pending[i] == b'\n' {
                     let record = &conv_pending[last_emit..i];
-                    if record.len() >= cbs {
-                        out.extend_from_slice(&record[..cbs]);
+                    if record.len() >= p.cbs {
+                        out.extend_from_slice(&record[..p.cbs]);
                     } else {
                         out.extend_from_slice(record);
-                        out.resize(out.len() + (cbs - record.len()), b' ');
+                        out.resize(out.len() + (p.cbs - record.len()), b' ');
                     }
                     last_emit = i + 1;
                 }
             }
-            // Keep unprocessed trailing data for next iteration
             conv_pending = conv_pending[last_emit..].to_vec();
             Cow::Owned(out)
-        } else if need_unblock {
-            // unblock: process cbs-sized chunks, replace trailing spaces with \n
+        } else if p.need_unblock {
             conv_pending.extend_from_slice(data);
             let mut out = Vec::with_capacity(conv_pending.len());
             let mut pos = 0;
-            // Only process complete cbs-sized chunks, keep remainder
-            while pos + cbs <= conv_pending.len() {
-                let chunk = &conv_pending[pos..pos + cbs];
+            while pos + p.cbs <= conv_pending.len() {
+                let chunk = &conv_pending[pos..pos + p.cbs];
                 let mut last_non_space = 0;
                 for (j, &b) in chunk.iter().enumerate() {
                     if b != b' ' { last_non_space = j + 1; }
                 }
                 out.extend_from_slice(&chunk[..last_non_space]);
                 out.push(b'\n');
-                pos += cbs;
+                pos += p.cbs;
             }
-            // Keep unprocessed trailing data
             conv_pending = conv_pending[pos..].to_vec();
             Cow::Owned(out)
         } else {
@@ -1154,7 +1185,7 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
         };
 
         // --- Write to output ---
-        if twobufs && ibs != obs && !need_block && !need_unblock {
+        if p.twobufs && ibs != obs && !p.need_block && !p.need_unblock {
             // TWOBUFS path: accumulate to obs-sized output blocks
             let mut src_pos = 0;
             while src_pos < final_data.len() {
@@ -1165,16 +1196,13 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
                 accum_len += take;
                 src_pos += take;
 
-                // When we have a full obs block, write it out
                 while accum_len >= obs {
                     let chunk = &accum_buf[..obs];
                     write_output_chunk(
-                        &mut output, chunk, need_sparse,
+                        output, chunk, p.need_sparse,
                         &mut stats.bytes_copied, prog, of_path_str,
                     )?;
-                    // Record output stats
                     stats.records_out_full += 1;
-                    // Shift remaining data
                     if accum_len > obs {
                         let leftover = accum_len - obs;
                         accum_buf.copy_within(obs..obs + leftover, 0);
@@ -1184,86 +1212,94 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
                     }
                 }
             }
-        } else if twobufs && (need_block || need_unblock) {
-            // Block/unblock already produces cbs-sized records;
-            // write them directly as obs-sized (cbs=obs typically)
+        } else if p.twobufs && (p.need_block || p.need_unblock) {
             let mut src_pos = 0;
             while src_pos < final_data.len() {
                 let to_write = std::cmp::min(obs, final_data.len() - src_pos);
                 let chunk = &final_data[src_pos..src_pos + to_write];
                 write_output_chunk(
-                    &mut output, chunk, need_sparse,
+                    output, chunk, p.need_sparse,
                     &mut stats.bytes_copied, prog, of_path_str,
                 )?;
-                if to_write == obs {
-                    stats.records_out_full += 1;
-                } else {
-                    stats.records_out_partial += 1;
-                }
+                record_output_stats(stats, to_write, obs);
                 src_pos += to_write;
             }
         } else {
             // Non-twobufs path or bs=ibs=obs: write what we read
-            let write_chunk = if twobufs { obs } else { final_data.len() };
+            let write_chunk = if p.twobufs { obs } else { final_data.len() };
             let mut written_total = 0;
             while written_total < final_data.len() {
                 let to_write = std::cmp::min(write_chunk, final_data.len() - written_total);
                 let chunk = &final_data[written_total..written_total + to_write];
                 write_output_chunk(
-                    &mut output, chunk, need_sparse,
+                    output, chunk, p.need_sparse,
                     &mut stats.bytes_copied, prog, of_path_str,
                 )?;
                 written_total += to_write;
             }
-            if written_total == obs {
-                stats.records_out_full += 1;
-            } else {
-                stats.records_out_partial += 1;
-            }
+            record_output_stats(stats, written_total, obs);
         }
 
         stats.blocks_copied += 1;
 
         // Progress output
         if s.status == StatusLevel::Progress {
-            if stats.last_progress.elapsed() >= progress_interval {
-                print_progress(stats, max_bytes, prog, true);
+            if stats.last_progress.elapsed() >= p.progress_interval {
+                print_progress(stats, p.max_bytes, prog, true);
                 stats.last_progress = Instant::now();
             }
         }
     }
 
+    Ok(CopyLoopState { accum_buf, accum_len, conv_pending })
+}
+
+// ===== State passed from copy_loop to flush_remaining =====
+
+struct CopyLoopState {
+    accum_buf: Vec<u8>,
+    accum_len: usize,
+    conv_pending: Vec<u8>,
+}
+
+// ===== Flush remaining data at EOF =====
+
+#[cfg(windows)]
+fn flush_remaining(
+    p: &CopyParams,
+    stats: &mut Stats,
+    prog: &str,
+    output: &mut OutputTarget,
+    of_path_str: &str,
+    state: CopyLoopState,
+) -> Result<(), String> {
+    let obs = p.obs;
+
     // Handle remaining accumulated data (TWOBUFS partial block at EOF)
-    if accum_len > 0 {
-        let chunk = &accum_buf[..accum_len];
+    if state.accum_len > 0 {
+        let chunk = &state.accum_buf[..state.accum_len];
         write_output_chunk(
-            &mut output, chunk, need_sparse,
+            output, chunk, p.need_sparse,
             &mut stats.bytes_copied, prog, of_path_str,
         )?;
-        if accum_len == obs {
-            stats.records_out_full += 1;
-        } else {
-            stats.records_out_partial += 1;
-        }
+        record_output_stats(stats, state.accum_len, obs);
     }
 
     // Handle remaining block/unblock data at EOF
-    if !conv_pending.is_empty() {
-        let final_data: Vec<u8> = if need_block {
-            // Flush remaining data as a final padded record
-            let mut out = Vec::with_capacity(cbs);
-            let record = &conv_pending[..];
-            if record.len() >= cbs {
-                out.extend_from_slice(&record[..cbs]);
+    if !state.conv_pending.is_empty() {
+        let final_data: Vec<u8> = if p.need_block {
+            let mut out = Vec::with_capacity(p.cbs);
+            let record = &state.conv_pending[..];
+            if record.len() >= p.cbs {
+                out.extend_from_slice(&record[..p.cbs]);
             } else {
                 out.extend_from_slice(record);
-                out.resize(out.len() + (cbs - record.len()), b' ');
+                out.resize(out.len() + (p.cbs - record.len()), b' ');
             }
             out
-        } else if need_unblock {
-            // Flush remaining data as a final unblock record
-            let mut out = Vec::with_capacity(cbs);
-            let chunk = &conv_pending[..];
+        } else if p.need_unblock {
+            let mut out = Vec::with_capacity(p.cbs);
+            let chunk = &state.conv_pending[..];
             let mut last_non_space = 0;
             for (j, &b) in chunk.iter().enumerate() {
                 if b != b' ' { last_non_space = j + 1; }
@@ -1272,30 +1308,76 @@ fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
             out.push(b'\n');
             out
         } else {
-            conv_pending.clone()
+            state.conv_pending.clone()
         };
-        // Write the flushed data
-        let write_chunk = if twobufs { obs } else { final_data.len() };
+
+        let write_chunk = if p.twobufs { obs } else { final_data.len() };
         let mut written_total = 0;
         while written_total < final_data.len() {
             let to_write = std::cmp::min(write_chunk, final_data.len() - written_total);
             let chunk = &final_data[written_total..written_total + to_write];
             write_output_chunk(
-                &mut output, chunk, need_sparse,
+                output, chunk, p.need_sparse,
                 &mut stats.bytes_copied, prog, of_path_str,
             )?;
             written_total += to_write;
         }
-        if !twobufs {
-            if written_total == obs {
-                stats.records_out_full += 1;
-            } else {
-                stats.records_out_partial += 1;
-            }
+        if !p.twobufs {
+            record_output_stats(stats, written_total, obs);
         }
     }
 
+    Ok(())
+}
+
+// ===== Orchestrator =====
+
+#[cfg(windows)]
+fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
+    // --- Open input ---
+    let if_name = s.if_path.as_deref().unwrap_or("standard input");
+    let mut input = open_input(s, prog, if_name)?;
+
+    // --- Skip input blocks ---
+    skip_input(s, &mut input, prog, if_name)?;
+
+    // --- Open output ---
+    let of_is_device = s.of_path.as_ref().map(|p| volume::is_device_path(p)).unwrap_or(false);
+    let seek_bytes = compute_seek_bytes(s);
+    let oflag_write_through = s.oflag.contains(&IoFlag::Dsync)
+        || s.oflag.contains(&IoFlag::Sync)
+        || s.conv.contains(&Conv::Fsync)
+        || s.conv.contains(&Conv::Fdatasync);
+    let oflag_append = s.oflag.contains(&IoFlag::Append);
+
+    // vol_guards must outlive `output` (Rust drops in reverse declaration order).
+    // We assign inside a block, then hold a reference to prevent early drop.
+    let vol_guards: Vec<volume::VolumeLockGuard>;
+    let mut output: OutputTarget;
+    {
+        let (out, guards) = open_output(s, of_is_device, seek_bytes, oflag_write_through, oflag_append, prog)?;
+        output = out;
+        vol_guards = guards;
+    }
+    let _ = &vol_guards; // keep volume locks alive until function returns
+
+    // --- Compute copy parameters ---
+    let params = CopyParams::from_settings(s);
+    let of_path_str = s.of_path.as_deref().unwrap_or("stdout");
+
+    // --- Main copy loop ---
+    let loop_state = copy_loop(s, &params, stats, prog, &mut input, &mut output, if_name, of_path_str)?;
+
+    // --- Flush remaining data ---
+    flush_remaining(&params, stats, prog, &mut output, of_path_str, loop_state)?;
+
+    // --- Finish: flush, refresh, stats, verify ---
     finish_dd(s, stats, prog, &mut output, of_is_device)
+}
+
+#[cfg(not(windows))]
+fn run_dd(_s: &Settings, _stats: &mut Stats, _prog: &str) -> Result<(), String> {
+    Err("windd requires Windows".to_string())
 }
 
 /// Write a chunk to output, handling conv=sparse by seeking past all-NUL blocks.

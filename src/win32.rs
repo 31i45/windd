@@ -25,7 +25,10 @@ pub struct AlignedBuffer {
 #[cfg(windows)]
 impl AlignedBuffer {
     /// Allocate a buffer aligned to 512 bytes (sector alignment for NO_BUFFERING).
-    /// Capacity is rounded up to sector boundary. Buffer is zero-initialized.
+    /// Capacity is rounded up to sector boundary. Buffer is **not** zero-initialized
+    /// for performance: write buffers are filled before use, read buffers are filled
+    /// by ReadFile. The caller must ensure partial-flush tail sectors are zeroed
+    /// (see `flush_write_pending` in block_device.rs).
     pub fn new(size: usize) -> Self {
         let capacity = ((size + 511) / 512) * 512;
         unsafe {
@@ -33,7 +36,6 @@ impl AlignedBuffer {
             if ptr.is_null() {
                 panic!("AlignedBuffer: _aligned_malloc failed for {} bytes", capacity);
             }
-            std::ptr::write_bytes(ptr, 0, capacity);
             Self { ptr, capacity }
         }
     }

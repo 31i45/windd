@@ -282,6 +282,13 @@ impl WindowsBlockDevice {
         if self.write_partial_len > 0 {
             if self.is_raw_device {
                 let aligned = ((self.write_partial_len + SECTOR_SIZE - 1) / SECTOR_SIZE) * SECTOR_SIZE;
+                // Zero-fill the tail sector padding to avoid writing stale/uninitialized
+                // data to the device. AlignedBuffer is no longer zero-initialized.
+                if aligned > self.write_partial_len {
+                    for b in &mut self.write_buf.buf()[self.write_partial_len..aligned] {
+                        *b = 0;
+                    }
+                }
                 Self::raw_write(self.handle, self.write_buf.sub(aligned))?;
             } else {
                 Self::raw_write(self.handle, self.write_buf.sub(self.write_partial_len))?;
