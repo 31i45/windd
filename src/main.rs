@@ -20,6 +20,7 @@ mod copy;
 mod dd;
 mod detect;
 mod drive;
+mod error;
 mod flasher;
 mod io;
 mod stats;

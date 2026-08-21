@@ -4,6 +4,8 @@
 // seek=, status=, conv=, iflag=, oflag=) plus windd's non-standard extensions
 // (--list, --verify, --decompress).
 
+use crate::error::DdError;
+
 // ===== Byte size suffix parser (GNU dd compatible) =====
 //
 // Suffix table (from GNU coreutils dd man page):
@@ -386,7 +388,7 @@ Non-standard extensions (windd):
 
 // ===== Argument parsing =====
 
-pub fn parse_args(args: Vec<String>, prog: &str) -> Result<Settings, String> {
+pub fn parse_args(args: Vec<String>, prog: &str) -> Result<Settings, DdError> {
     let mut settings = Settings::default();
 
     for arg in &args {
@@ -461,7 +463,7 @@ pub fn parse_args(args: Vec<String>, prog: &str) -> Result<Settings, String> {
                         "noxfer" => StatusLevel::Noxfer,
                         "progress" => StatusLevel::Progress,
                         "" => StatusLevel::Default, // GNU dd: status="" means default
-                        _ => return Err(format!("{}: unrecognized status level: '{}'", prog, val)),
+                        _ => return Err(format!("{}: unrecognized status level: '{}'", prog, val).into()),
                     };
                 }
                 "conv" => settings.conv = parse_conv(val, prog)?,
@@ -470,10 +472,10 @@ pub fn parse_args(args: Vec<String>, prog: &str) -> Result<Settings, String> {
                 // Aliases (GNU dd accepts these)
                 "iseek" => settings.skip = Some(parse_count(val).map_err(|e| format!("{}: {}", prog, e))?),
                 "oseek" => settings.seek = Some(parse_count(val).map_err(|e| format!("{}: {}", prog, e))?),
-                _ => return Err(format!("{}: unrecognized operand: '{}'", prog, arg)),
+                _ => return Err(format!("{}: unrecognized operand: '{}'", prog, arg).into()),
             }
         } else {
-            return Err(format!("{}: unrecognized operand: '{}'", prog, arg));
+            return Err(format!("{}: unrecognized operand: '{}'", prog, arg).into());
         }
     }
 

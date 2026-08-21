@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use crate::args::{Conv, IoFlag, Settings};
 use crate::block_device::{OpenMode, WindowsBlockDevice};
 use crate::copy::{copy_loop, flush_remaining, CopyParams};
+use crate::error::DdError;
 use crate::io::{compute_seek_bytes, open_input, open_output, skip_input, OutputTarget};
 use crate::stats::{print_stats, Stats};
 use crate::volume;
@@ -110,7 +111,7 @@ pub fn process_signals(s: &Settings, stats: &mut Stats, prog: &str) -> bool {
 // ===== Orchestrator =====
 
 #[cfg(windows)]
-pub fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String> {
+pub fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), DdError> {
     // --- Open input ---
     let if_name = s.if_path.as_deref().unwrap_or("standard input");
     let mut input = open_input(s, prog, if_name)?;
@@ -152,12 +153,13 @@ pub fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), String>
     flush_remaining(&params, stats, prog, &mut output, of_path_str, loop_state)?;
 
     // --- Finish: flush, refresh, stats, verify ---
-    finish_dd(s, stats, prog, &mut output, of_is_device)
+    finish_dd(s, stats, prog, &mut output, of_is_device)?;
+    Ok(())
 }
 
 #[cfg(not(windows))]
-pub fn run_dd(_s: &Settings, _stats: &mut Stats, _prog: &str) -> Result<(), String> {
-    Err("windd requires Windows".to_string())
+pub fn run_dd(_s: &Settings, _stats: &mut Stats, _prog: &str) -> Result<(), DdError> {
+    Err(DdError::UnsupportedPlatform)
 }
 
 // ===== Finish: flush, refresh, stats, verify =====

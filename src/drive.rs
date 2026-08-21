@@ -6,6 +6,8 @@
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 
+use crate::error::DdError;
+
 // CREATE_NO_WINDOW flag prevents PowerShell console from flashing
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
@@ -18,7 +20,7 @@ pub struct Drive {
     pub mountpoints: Vec<String>, // drive letters e.g. ["E:"]
 }
 
-pub fn list_drives() -> Result<Vec<Drive>, String> {
+pub fn list_drives() -> Result<Vec<Drive>, DdError> {
     // PowerShell outputs TSV: Index\tModel\tSize\tMountpoints\tIsSystem
     // Using \t as delimiter (models can contain spaces but not tabs)
     let script = r#"
@@ -54,7 +56,7 @@ pub fn list_drives() -> Result<Vec<Drive>, String> {
 
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("PowerShell WMI query failed: {}", err.trim()));
+        return Err(format!("PowerShell WMI query failed: {}", err.trim()).into());
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
