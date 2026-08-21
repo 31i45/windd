@@ -1014,6 +1014,189 @@ fn record_output_stats(stats: &mut Stats, written: usize, obs: usize) {
     }
 }
 
+// ===== Read one input block =====
+
+/// Read one input block, handling fullblock and noerror flags.
+/// Returns Ok(n_read) where 0 means EOF. Also updates read stats.
+#[cfg(windows)]
+fn read_one_block(
+    input: &mut Box<dyn Read>,
+    read_buf: &mut [u8],
+    target_read: usize,
+    p: &CopyParams,
+    prog: &str,
+    if_name: &str,
+    stats: &mut Stats,
+) -> Result<usize, String> {
+    let ibs = p.ibs;
+    let n_read = if p.fullblock {
+        // iflag=fullblock: accumulate full blocks
+        let mut total = 0;
+        loop {
+            match input.read(&mut read_buf[total..target_read]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n;
+                    if total >= target_read { break; }
+                }
+                Err(e) if p.need_noerror => {
+                    eprintln!("{}: error reading '{}': {}", prog, if_name, e);
+                    if p.need_sync {
+                        for b in &mut read_buf[total..target_read] { *b = 0; }
+                        total = target_read;
+                    }
+                    break;
+                }
+                Err(e) => return Err(format!("{}: failed to read '{}': {}", prog, if_name, e)),
+            }
+        }
+        total
+    } else {
+        loop {
+            match input.read(&mut read_buf[..target_read]) {
+                Ok(0) => break 0usize,
+                Ok(n) => break n,
+                Err(e) if p.need_noerror => {
+                    eprintln!("{}: error reading '{}': {}", prog, if_name, e);
+                    if p.need_sync {
+                        for b in &mut read_buf[..target_read] { *b = 0; }
+                        break target_read;
+                    }
+                    continue;
+                }
+                Err(e) => return Err(format!("{}: failed to read '{}': {}", prog, if_name, e)),
+            }
+        }
+    };
+
+    // Record stats: full vs partial read
+    if n_read == ibs {
+        stats.records_in_full += 1;
+    } else {
+        stats.records_in_partial += 1;
+    }
+
+    Ok(n_read)
+}
+
+// ===== Process conv=block / conv=unblock =====
+
+/// Handle conv=block / conv=unblock conversion.
+/// Records can span multiple ibs reads, so `conv_pending` persists
+/// across calls. When neither block nor unblock is active, returns
+/// the input data unchanged (Cow::Borrowed).
+fn process_block_unblock<'a>(
+    conv_pending: &mut Vec<u8>,
+    data: &'a [u8],
+    cbs: usize,
+    need_block: bool,
+    need_unblock: bool,
+) -> Cow<'a, [u8]> {
+    if need_block {
+        conv_pending.extend_from_slice(data);
+        let mut out = Vec::with_capacity(conv_pending.len());
+        let mut last_emit = 0;
+        for i in 0..conv_pending.len() {
+            if conv_pending[i] == b'\n' {
+                let record = &conv_pending[last_emit..i];
+                if record.len() >= cbs {
+                    out.extend_from_slice(&record[..cbs]);
+                } else {
+                    out.extend_from_slice(record);
+                    out.resize(out.len() + (cbs - record.len()), b' ');
+                }
+                last_emit = i + 1;
+            }
+        }
+        conv_pending.drain(0..last_emit);
+        Cow::Owned(out)
+    } else if need_unblock {
+        conv_pending.extend_from_slice(data);
+        let mut out = Vec::with_capacity(conv_pending.len());
+        let mut pos = 0;
+        while pos + cbs <= conv_pending.len() {
+            let chunk = &conv_pending[pos..pos + cbs];
+            let mut last_non_space = 0;
+            for (j, &b) in chunk.iter().enumerate() {
+                if b != b' ' { last_non_space = j + 1; }
+            }
+            out.extend_from_slice(&chunk[..last_non_space]);
+            out.push(b'\n');
+            pos += cbs;
+        }
+        conv_pending.drain(0..pos);
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(data)
+    }
+}
+
+// ===== Write output data =====
+
+/// Write `final_data` to output, handling TWOBUFS accumulation paths
+/// and recording output statistics.
+#[cfg(windows)]
+fn write_output(
+    wctx: &mut WriteContext,
+    final_data: &[u8],
+    p: &CopyParams,
+    accum_buf: &mut Vec<u8>,
+    accum_len: &mut usize,
+    stats: &mut Stats,
+) -> Result<(), String> {
+    let ibs = p.ibs;
+    let obs = p.obs;
+
+    if p.twobufs && ibs != obs && !p.need_block && !p.need_unblock {
+        // TWOBUFS path: accumulate to obs-sized output blocks
+        let mut src_pos = 0;
+        while src_pos < final_data.len() {
+            let space = obs - *accum_len;
+            let take = std::cmp::min(space, final_data.len() - src_pos);
+            accum_buf[*accum_len..*accum_len + take]
+                .copy_from_slice(&final_data[src_pos..src_pos + take]);
+            *accum_len += take;
+            src_pos += take;
+
+            while *accum_len >= obs {
+                let chunk = &accum_buf[..obs];
+                wctx.write_chunk(chunk, &mut stats.bytes_copied)?;
+                stats.records_out_full += 1;
+                if *accum_len > obs {
+                    let leftover = *accum_len - obs;
+                    accum_buf.copy_within(obs..obs + leftover, 0);
+                    *accum_len = leftover;
+                } else {
+                    *accum_len = 0;
+                }
+            }
+        }
+    } else if p.twobufs && (p.need_block || p.need_unblock) {
+        // TWOBUFS + block/unblock: write in obs-sized chunks
+        let mut src_pos = 0;
+        while src_pos < final_data.len() {
+            let to_write = std::cmp::min(obs, final_data.len() - src_pos);
+            let chunk = &final_data[src_pos..src_pos + to_write];
+            wctx.write_chunk(chunk, &mut stats.bytes_copied)?;
+            record_output_stats(stats, to_write, obs);
+            src_pos += to_write;
+        }
+    } else {
+        // Non-twobufs path or bs=ibs=obs: write what we read
+        let write_chunk = if p.twobufs { obs } else { final_data.len() };
+        let mut written_total = 0;
+        while written_total < final_data.len() {
+            let to_write = std::cmp::min(write_chunk, final_data.len() - written_total);
+            let chunk = &final_data[written_total..written_total + to_write];
+            wctx.write_chunk(chunk, &mut stats.bytes_copied)?;
+            written_total += to_write;
+        }
+        record_output_stats(stats, written_total, obs);
+    }
+
+    Ok(())
+}
+
 // ===== Main copy loop =====
 
 #[cfg(windows)]
@@ -1058,7 +1241,7 @@ fn copy_loop(
             if stats.blocks_copied >= max { break; }
         }
 
-        // Read one input block
+        // Calculate read size
         let target_read = if let Some(max) = p.max_bytes {
             std::cmp::min(ibs, (max - stats.bytes_copied) as usize) as usize
         } else {
@@ -1078,57 +1261,9 @@ fn copy_loop(
             std::process::exit(1);
         }
 
-        let n_read = if p.fullblock {
-            // iflag=fullblock: accumulate full blocks
-            let mut total = 0;
-            loop {
-                match input.read(&mut read_buf[total..target_read]) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        total += n;
-                        if total >= target_read { break; }
-                    }
-                    Err(e) if p.need_noerror => {
-                        eprintln!("{}: error reading '{}': {}", prog, if_name, e);
-                        if p.need_sync {
-                            for b in &mut read_buf[total..target_read] { *b = 0; }
-                            total = target_read;
-                        }
-                        break;
-                    }
-                    Err(e) => return Err(format!("{}: failed to read '{}': {}", prog, if_name, e)),
-                }
-            }
-            total
-        } else {
-            loop {
-                match input.read(&mut read_buf[..target_read]) {
-                    Ok(0) => break 0usize,
-                    Ok(n) => break n,
-                    Err(e) if p.need_noerror => {
-                        eprintln!("{}: error reading '{}': {}", prog, if_name, e);
-                        if p.need_sync {
-                            for b in &mut read_buf[..target_read] { *b = 0; }
-                            break target_read;
-                        }
-                        continue;
-                    }
-                    Err(e) => return Err(format!("{}: failed to read '{}': {}", prog, if_name, e)),
-                }
-            }
-        };
-
-        if n_read == 0 {
-            // EOF — break to flush accumulated data
-            break;
-        }
-
-        // Record stats: full vs partial read
-        if n_read == ibs {
-            stats.records_in_full += 1;
-        } else {
-            stats.records_in_partial += 1;
-        }
+        // Read one input block
+        let n_read = read_one_block(input, &mut read_buf, target_read, p, prog, if_name, stats)?;
+        if n_read == 0 { break; }
 
         // sync: pad to ibs with NULs (or spaces if block/unblock)
         let effective_len = if p.need_sync && n_read < ibs {
@@ -1177,91 +1312,13 @@ fn copy_loop(
             &read_buf[..effective_len]
         };
 
-        // --- Handle conv=block / conv=unblock ---
-        let final_data: Cow<[u8]> = if p.need_block {
-            conv_pending.extend_from_slice(data);
-            let mut out = Vec::with_capacity(conv_pending.len());
-            let mut last_emit = 0;
-            for i in 0..conv_pending.len() {
-                if conv_pending[i] == b'\n' {
-                    let record = &conv_pending[last_emit..i];
-                    if record.len() >= p.cbs {
-                        out.extend_from_slice(&record[..p.cbs]);
-                    } else {
-                        out.extend_from_slice(record);
-                        out.resize(out.len() + (p.cbs - record.len()), b' ');
-                    }
-                    last_emit = i + 1;
-                }
-            }
-            conv_pending.drain(0..last_emit);
-            Cow::Owned(out)
-        } else if p.need_unblock {
-            conv_pending.extend_from_slice(data);
-            let mut out = Vec::with_capacity(conv_pending.len());
-            let mut pos = 0;
-            while pos + p.cbs <= conv_pending.len() {
-                let chunk = &conv_pending[pos..pos + p.cbs];
-                let mut last_non_space = 0;
-                for (j, &b) in chunk.iter().enumerate() {
-                    if b != b' ' { last_non_space = j + 1; }
-                }
-                out.extend_from_slice(&chunk[..last_non_space]);
-                out.push(b'\n');
-                pos += p.cbs;
-            }
-            conv_pending.drain(0..pos);
-            Cow::Owned(out)
-        } else {
-            Cow::Borrowed(data)
-        };
+        // Handle conv=block / conv=unblock
+        let final_data = process_block_unblock(
+            &mut conv_pending, data, p.cbs, p.need_block, p.need_unblock,
+        );
 
-        // --- Write to output ---
-        if p.twobufs && ibs != obs && !p.need_block && !p.need_unblock {
-            // TWOBUFS path: accumulate to obs-sized output blocks
-            let mut src_pos = 0;
-            while src_pos < final_data.len() {
-                let space = obs - accum_len;
-                let take = std::cmp::min(space, final_data.len() - src_pos);
-                accum_buf[accum_len..accum_len + take]
-                    .copy_from_slice(&final_data[src_pos..src_pos + take]);
-                accum_len += take;
-                src_pos += take;
-
-                while accum_len >= obs {
-                    let chunk = &accum_buf[..obs];
-                    wctx.write_chunk(chunk, &mut stats.bytes_copied)?;
-                    stats.records_out_full += 1;
-                    if accum_len > obs {
-                        let leftover = accum_len - obs;
-                        accum_buf.copy_within(obs..obs + leftover, 0);
-                        accum_len = leftover;
-                    } else {
-                        accum_len = 0;
-                    }
-                }
-            }
-        } else if p.twobufs && (p.need_block || p.need_unblock) {
-            let mut src_pos = 0;
-            while src_pos < final_data.len() {
-                let to_write = std::cmp::min(obs, final_data.len() - src_pos);
-                let chunk = &final_data[src_pos..src_pos + to_write];
-                wctx.write_chunk(chunk, &mut stats.bytes_copied)?;
-                record_output_stats(stats, to_write, obs);
-                src_pos += to_write;
-            }
-        } else {
-            // Non-twobufs path or bs=ibs=obs: write what we read
-            let write_chunk = if p.twobufs { obs } else { final_data.len() };
-            let mut written_total = 0;
-            while written_total < final_data.len() {
-                let to_write = std::cmp::min(write_chunk, final_data.len() - written_total);
-                let chunk = &final_data[written_total..written_total + to_write];
-                wctx.write_chunk(chunk, &mut stats.bytes_copied)?;
-                written_total += to_write;
-            }
-            record_output_stats(stats, written_total, obs);
-        }
+        // Write to output
+        write_output(&mut wctx, &final_data, p, &mut accum_buf, &mut accum_len, stats)?;
 
         stats.blocks_copied += 1;
 
