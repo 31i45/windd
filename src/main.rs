@@ -14,6 +14,7 @@
 
 mod args;
 mod block_device;
+mod common;
 mod conv_tables;
 mod copy;
 mod dd;

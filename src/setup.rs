@@ -14,6 +14,10 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "console")]
 
+#[path = "common.rs"]
+mod common;
+
+use common::{is_elevated, to_wide};
 use std::path::{Path, PathBuf};
 
 const INSTALL_DIR: &str = r"C:\Program Files\windd";
@@ -71,34 +75,6 @@ fn print_help() {
     println!("  --help       Show this help");
 }
 
-// ===== Elevation check =====
-
-#[cfg(windows)]
-fn is_elevated() -> bool {
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    unsafe {
-        let mut token = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
-            return false;
-        }
-        let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
-        let mut size = 0u32;
-        let ok = GetTokenInformation(
-            token, TokenElevation,
-            Some(&mut elev as *mut _ as *mut _),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut size,
-        ).is_ok();
-        let _ = windows::Win32::Foundation::CloseHandle(token);
-        ok && elev.TokenIsElevated != 0
-    }
-}
-
-#[cfg(not(windows))]
-fn is_elevated() -> bool { true }
-
 // ===== Re-elevate via ShellExecuteW "runas" =====
 
 #[cfg(windows)]
@@ -131,15 +107,6 @@ fn re_elevate(args: &[String]) {
 
 #[cfg(not(windows))]
 fn re_elevate(_args: &[String]) {}
-
-// ===== Wide string conversion =====
-
-#[cfg(windows)]
-fn to_wide(s: &str) -> Vec<u16> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
-}
 
 // ===== Install =====
 
