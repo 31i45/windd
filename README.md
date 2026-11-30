@@ -176,6 +176,17 @@ pwsh -NoProfile -File tests/functional.ps1
 
 The script runs 18 numbered functional cases (24 assertions total) covering basic copy, `bs`/`count`/`skip`/`seek`, `conv=` variants, status output, and `--help`/`--version`, in an isolated temporary directory. Raw-disk I/O and administrator-only behavior must be tested manually.
 
+## Releasing
+
+Push a version tag to build the Windows binaries and publish a GitHub Release:
+
+```bash
+git tag v0.1.2
+git push origin v0.1.2
+```
+
+The workflow in [`.github/workflows/release.yml`](.github/workflows/release.yml) runs a two-pass release build (so `windd_setup.exe` embeds `windd.exe`), runs the functional tests, and attaches `windd.exe`, `windd_setup.exe`, and `SHA256SUMS.txt` to the release. Keep the tag and the version in `Cargo.toml` in sync.
+
 ## Dependencies
 
 | Crate     | Purpose                                                  |
@@ -205,11 +216,11 @@ No Tauri, no serde, no tokio, no clap — just the bare minimum.
 
 These are **not implemented** — they are planned work:
 
-- **CI + Rust tests** — add CI and Rust unit/integration tests; currently only the PowerShell functional script exists.
+- **CI + Rust tests** — add PR CI and Rust unit/integration tests; the release workflow runs the PowerShell functional script, but there is no PR validation yet.
 - **I/O flags** — implement or explicitly reject the accepted-but-no-op flags (`nonblock`, `noatime`, `nocache`, `noctty`, `nofollow`, `directory`), and honor `oflag=dsync|sync` / `conv=fsync|fdatasync` for regular files.
 - **`--verify` on files** — extend it to regular-file targets.
 - **ZIP extraction** — `.zip` currently extracts only the first entry to a temp file; add entry selection and/or streaming extraction.
-- **Release automation** — automate release packaging (installer + SHA-256 checksums) to replace manual release bundles, and optionally add code signing.
+- **Release automation** — packaging (installer + SHA-256 checksums) is automated by `.github/workflows/release.yml` on `v*` tags; remaining work is code signing.
 
 ## License
 
