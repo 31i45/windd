@@ -46,7 +46,8 @@ jobs:
         run: |
           # Drop the package fingerprints so Cargo must re-run build.rs and
           # relink windd_setup.exe now that target/release/windd.exe exists.
-          # Touching build.rs is not reliable enough across Cargo versions.
+          # Also pass the exact binary path instead of relying on OUT_DIR depth.
+          $env:WINDD_EMBED_PATH = (Resolve-Path target/release/windd.exe).Path
           Get-ChildItem target/release/.fingerprint -Directory -Filter 'windd-*' -ErrorAction SilentlyContinue |
             Remove-Item -Recurse -Force
           cargo build --release --locked --bin windd_setup
@@ -58,7 +59,14 @@ jobs:
           $setup = (Get-Item target/release/windd_setup.exe).Length
           Write-Host "windd.exe:       $windd bytes"
           Write-Host "windd_setup.exe: $setup bytes"
+          Write-Host "WINDD_EMBED_PATH=$env:WINDD_EMBED_PATH"
           Write-Host "::notice title=Installer sizes::windd.exe=$windd bytes, windd_setup.exe=$setup bytes"
+          Get-ChildItem target/release/build -Directory -Filter 'windd-*' -ErrorAction SilentlyContinue |
+            ForEach-Object {
+              $embedded = Join-Path $_.FullName 'out/windd_embedded.exe'
+              $size = if (Test-Path $embedded) { (Get-Item $embedded).Length } else { 'missing' }
+              Write-Host "::notice title=Embed probe::$($_.Name) windd_embedded.exe=$size"
+            }
           if ($setup -le $windd) {
             throw "windd_setup.exe ($setup bytes) does not embed windd.exe ($windd bytes). Did the two-pass build run?"
           }
