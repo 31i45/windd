@@ -39,16 +39,17 @@ jobs:
       # The installer embeds windd.exe at compile time, so the release build
       # must run twice: pass 1 produces windd.exe, pass 2 embeds it.
       - name: Build windd.exe (pass 1)
-        run: cargo build --release --locked
+        run: cargo build --release --locked --bin windd
 
       - name: Build windd_setup.exe with embedded windd.exe (pass 2)
         shell: pwsh
         run: |
-          # Force build.rs to re-run now that windd.exe exists. Cargo does not
-          # always treat the newly created target/release/windd.exe as a change,
-          # which would leave windd_setup.exe with the empty placeholder.
-          (Get-Item build.rs).LastWriteTime = Get-Date
-          cargo build --release --locked
+          # Drop the package fingerprints so Cargo must re-run build.rs and
+          # relink windd_setup.exe now that target/release/windd.exe exists.
+          # Touching build.rs is not reliable enough across Cargo versions.
+          Get-ChildItem target/release/.fingerprint -Directory -Filter 'windd-*' -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force
+          cargo build --release --locked --bin windd_setup
 
       - name: Verify installer embeds windd.exe
         shell: pwsh
@@ -57,6 +58,7 @@ jobs:
           $setup = (Get-Item target/release/windd_setup.exe).Length
           Write-Host "windd.exe:       $windd bytes"
           Write-Host "windd_setup.exe: $setup bytes"
+          Write-Host "::notice title=Installer sizes::windd.exe=$windd bytes, windd_setup.exe=$setup bytes"
           if ($setup -le $windd) {
             throw "windd_setup.exe ($setup bytes) does not embed windd.exe ($windd bytes). Did the two-pass build run?"
           }
