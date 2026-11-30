@@ -27,8 +27,12 @@ fn main() {
 
     let windd_exe = target_release.join("windd.exe");
 
+    // Always watch windd.exe. If it does not exist yet (first pass), Cargo
+    // treats the missing path as dirty and re-runs this script on the next
+    // build, so the second pass can embed the freshly built binary.
+    println!("cargo:rerun-if-changed={}", windd_exe.display());
+
     if windd_exe.exists() {
-        println!("cargo:rerun-if-changed={}", windd_exe.display());
         std::fs::copy(&windd_exe, &dest)
             .unwrap_or_else(|e| panic!("failed to copy windd.exe to OUT_DIR: {}", e));
     } else {

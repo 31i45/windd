@@ -17,12 +17,6 @@ pub struct ImageInfo {
 
 // ===== Format registry (OCP: single place to add new formats) =====
 
-/// Whether the format requires decompression before raw write
-#[allow(dead_code)]
-pub fn needs_decompression(format: &str) -> bool {
-    matches!(format, "gz" | "xz" | "bz2" | "zip")
-}
-
 fn file_ext(path: &str) -> String {
     std::path::Path::new(path)
         .extension()
@@ -47,34 +41,53 @@ pub fn detect_format(path: &str) -> ImageInfo {
 
 // ===== Image reader construction =====
 
-pub fn open_image_reader(
-    path: &str,
-    format: &str,
-) -> Result<(Box<dyn Read + Send>, Option<std::path::PathBuf>), String> {
+pub fn open_image_reader(path: &str, format: &str) -> Result<Box<dyn Read + Send>, String> {
     match format {
         "gz" => {
             let file = File::open(path).map_err(|e| format!("Cannot open image file: {}", e))?;
-            Ok((Box::new(std::io::BufReader::with_capacity(BUF_SIZE, flate2::read::GzDecoder::new(file))), None))
+            Ok(Box::new(std::io::BufReader::with_capacity(BUF_SIZE, flate2::read::GzDecoder::new(file))))
         }
         "zip" => {
             let temp_path = extract_zip_first_entry(path)?;
             let tf = open_file_sequential(temp_path.to_str().unwrap_or(""))?;
-            Ok((Box::new(tf), Some(temp_path)))
+            Ok(Box::new(TempFileReader { file: Some(tf), path: temp_path }))
         }
         "xz" => {
             let file = File::open(path).map_err(|e| format!("Cannot open image file: {}", e))?;
             let decoder = xz2::read::XzDecoder::new(file);
-            Ok((Box::new(std::io::BufReader::with_capacity(BUF_SIZE, decoder)), None))
+            Ok(Box::new(std::io::BufReader::with_capacity(BUF_SIZE, decoder)))
         }
         "bz2" => {
             let file = File::open(path).map_err(|e| format!("Cannot open image file: {}", e))?;
             let decoder = bzip2::read::BzDecoder::new(file);
-            Ok((Box::new(std::io::BufReader::with_capacity(BUF_SIZE, decoder)), None))
+            Ok(Box::new(std::io::BufReader::with_capacity(BUF_SIZE, decoder)))
         }
         _ => {
             let file = open_file_sequential(path)?;
-            Ok((Box::new(file), None))
+            Ok(Box::new(file))
         }
+    }
+}
+
+/// Reader for a temporary extracted ZIP entry that deletes the temp file on drop.
+///
+/// On Windows a file cannot be deleted while a handle to it is open, so the
+/// handle is held in an `Option` and released (`take`) before removal.
+struct TempFileReader {
+    file: Option<File>,
+    path: std::path::PathBuf,
+}
+
+impl Read for TempFileReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.file.as_mut().unwrap().read(buf)
+    }
+}
+
+impl Drop for TempFileReader {
+    fn drop(&mut self) {
+        self.file.take();
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 

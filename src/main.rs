@@ -21,7 +21,6 @@ mod dd;
 mod detect;
 mod drive;
 mod error;
-mod flasher;
 mod io;
 mod stats;
 mod volume;
@@ -59,7 +58,7 @@ fn main() {
 
     // Check elevation if writing to a device
     if let Some(ref of_path) = settings.of_path {
-        if volume::is_device_path(of_path) && !flasher::is_elevated() {
+        if volume::is_device_path(of_path) && !common::is_elevated() {
             eprintln!("{}: failed to open '{}': Permission denied", prog, of_path);
             eprintln!("  Administrator privileges required to write to raw disk.");
             eprintln!("  Re-run from an elevated terminal (cmd as Administrator / PowerShell as Administrator).");

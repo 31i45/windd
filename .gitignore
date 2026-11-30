@@ -2,3 +2,9 @@
 /.temp
 *.exe
 *.pdb
+/dist/
+/release-bundle/
+/releases/
+*.ilk
+*.exp
+*.tmp

@@ -17,8 +17,25 @@
 #[path = "common.rs"]
 mod common;
 
-use common::{is_elevated, to_wide};
+use common::is_elevated;
 use std::path::{Path, PathBuf};
+
+// ===== Wide string conversion =====
+//
+// Only used by windd_setup, so it lives here instead of common.rs
+// (which is compiled into the windd binary as well).
+
+#[cfg(windows)]
+fn to_wide(s: &str) -> Vec<u16> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(not(windows))]
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
 
 const INSTALL_DIR: &str = r"C:\Program Files\windd";
 const ENV_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";

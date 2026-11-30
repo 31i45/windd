@@ -83,7 +83,7 @@ impl WindowsBlockDevice {
     /// Open a block device with the given mode.
     /// Uses FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH for direct I/O.
     /// For WriteOnly/ReadWrite: also adds FILE_FLAG_OVERLAPPED for async writes.
-    pub fn open(device_path: &str, mode: OpenMode, _write_through: bool) -> Result<Self, String> {
+    pub fn open(device_path: &str, mode: OpenMode) -> Result<Self, String> {
         use windows::Win32::Storage::FileSystem::{
             FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
             FILE_ATTRIBUTE_NORMAL, FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH,
@@ -423,38 +423,6 @@ impl WindowsBlockDevice {
         Ok(to_copy)
     }
 
-    /// Read exactly `buf.len()` bytes or fail. Used by verify_output.
-    #[allow(dead_code)]
-    pub fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), String> {
-        let mut filled = 0;
-        while filled < buf.len() {
-            if self.read_buf_pos < self.read_buf_len {
-                let avail = self.read_buf_len - self.read_buf_pos;
-                let to_copy = std::cmp::min(avail, buf.len() - filled);
-                buf[filled..filled + to_copy].copy_from_slice(
-                    &self.read_buf.buf()[self.read_buf_pos..self.read_buf_pos + to_copy]
-                );
-                filled += to_copy;
-                self.read_buf_pos += to_copy;
-            }
-            if filled == buf.len() { break; }
-
-            let read_cap = self.read_buf.capacity();
-            let mut n = 0u32;
-            let r = unsafe {
-                windows::Win32::Storage::FileSystem::ReadFile(
-                    self.handle, Some(&mut self.read_buf.buf()[..read_cap]), Some(&mut n), None,
-                )
-            };
-            if r.is_err() || n == 0 {
-                return Err(format!("Read failed at offset {}", filled));
-            }
-            self.read_buf_pos = 0;
-            self.read_buf_len = n as usize;
-        }
-        Ok(())
-    }
-
     pub fn seek(&mut self, pos: u64) -> Result<(), String> {
         self.flush_write_pending()?;
         self.read_buf_pos = 0;
@@ -490,23 +458,6 @@ impl WindowsBlockDevice {
             if r.is_err() { return Err(format!("Relative seek by {} failed", delta)); }
         }
         Ok(())
-    }
-
-    /// Get the current file offset.
-    #[allow(dead_code)]
-    pub fn position(&self) -> Result<u64, String> {
-        if self.is_overlapped {
-            Ok(self.write_offset)
-        } else {
-            let mut pos: i64 = 0;
-            let r = unsafe {
-                windows::Win32::Storage::FileSystem::SetFilePointerEx(
-                    self.handle, 0, Some(&mut pos),
-                    windows::Win32::Storage::FileSystem::FILE_CURRENT,
-                )
-            };
-            if r.is_err() { Err("Failed to get file position".to_string()) } else { Ok(pos as u64) }
-        }
     }
 
     /// Returns true if this is a raw device (NO_BUFFERING active).

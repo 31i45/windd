@@ -1,0 +1,21 @@
+# Checklist
+
+- [x] `src/flasher.rs` 已删除，仓库内不存在 `flasher::` 引用，`main.rs` 使用 `common::is_elevated()`
+- [x] `needs_decompression`、`read_exact`、`position` 已删除且无残留引用
+- [x] 不再存在掩盖未使用代码的 `#[allow(dead_code)]`；`cargo build --release` 无本 crate 警告
+- [x] 无效的 `write_through` 参数链路已移除，设备打开标志仍为 `NO_BUFFERING | WRITE_THROUGH`
+- [x] `.zip` 解压产生的临时文件在读取结束后自动删除，`%TEMP%` 无 `windd_*.img` 残留
+- [x] `.temp/` 与根目录旧 `windd_setup.exe` 已删除
+- [x] 工作区不存在 `release-bundle/`、`dist/`、`releases/` 等历史发布目录
+- [x] `target/` 编译产物已清理，最终工作区只保留源码、文档与测试脚本
+- [x] `tests/functional.ps1` 已创建，运行后 18 个用例 / 24 项断言全部通过且不污染仓库目录
+- [x] `.gitignore` 已覆盖 `/target`、`/dist/`、`/release-bundle/`、`/releases/`、`*.ilk`、`*.exp`、`*.tmp`
+- [x] README 中 conv 数量为 16，操作数与 `src/args.rs` 一致
+- [x] README 的 I/O 标志说明与实现一致（区分已实现与仅接受）
+- [x] README 的 Win32 直写描述与实现一致（NO_BUFFERING + WRITE_THROUGH 始终开启）
+- [x] README 依赖表包含 `xz2`、`bzip2`、`zip`，与 `Cargo.toml` 一致
+- [x] README 安装章节的 releases 链接指向 `https://github.com/31i45/windd/releases`，并说明单文件内嵌安装
+- [x] README 构建章节说明连续构建两次与 MSRV 1.77.2
+- [x] 从 clean 状态连续构建两次后，`windd_setup.exe` 已真正嵌入 `windd.exe`（第二次构建后 719,872 字节 > `windd.exe` 561,152 字节，且不再出现占位警告）
+- [x] README 包含 Roadmap / 待办章节，列出现存限制与后续计划
+- [x] `git status` 只显示本次预期的源码、测试、文档与 `.gitignore` 修改

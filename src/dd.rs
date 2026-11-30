@@ -22,7 +22,6 @@ use crate::volume;
 // When invoked as "dd.exe" (alias created by windd_setup), behave exactly like
 // GNU dd: use "dd" as program name in all messages. Otherwise use "windd".
 
-#[allow(dead_code)]
 pub fn prog_name_static() -> &'static str {
     use std::sync::OnceLock;
     static NAME: OnceLock<&'static str> = OnceLock::new();
@@ -42,18 +41,10 @@ pub fn prog_name_static() -> &'static str {
 #[cfg(windows)]
 pub fn setup_console_utf8() {
     unsafe {
-        use windows::Win32::System::Console::{
-            GetConsoleWindow, GetStdHandle, SetConsoleOutputCP,
-            STD_OUTPUT_HANDLE, STD_ERROR_HANDLE,
-        };
+        use windows::Win32::System::Console::{SetConsoleCP, SetConsoleOutputCP};
         let _ = SetConsoleOutputCP(65001); // UTF-8
         // Also set input CP for consistency
-        use windows::Win32::System::Console::SetConsoleCP;
         let _ = SetConsoleCP(65001);
-        // Suppress unused warnings
-        let _ = GetConsoleWindow();
-        let _ = GetStdHandle(STD_OUTPUT_HANDLE);
-        let _ = GetStdHandle(STD_ERROR_HANDLE);
     }
 }
 
@@ -122,10 +113,6 @@ pub fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), DdError
     // --- Open output ---
     let of_is_device = s.of_path.as_ref().map(|p| volume::is_device_path(p)).unwrap_or(false);
     let seek_bytes = compute_seek_bytes(s);
-    let oflag_write_through = s.oflag.contains(&IoFlag::Dsync)
-        || s.oflag.contains(&IoFlag::Sync)
-        || s.conv.contains(&Conv::Fsync)
-        || s.conv.contains(&Conv::Fdatasync);
     let oflag_append = s.oflag.contains(&IoFlag::Append);
 
     // vol_guards must outlive `output` (Rust drops in reverse declaration order).
@@ -133,7 +120,7 @@ pub fn run_dd(s: &Settings, stats: &mut Stats, prog: &str) -> Result<(), DdError
     let vol_guards: Vec<volume::VolumeLockGuard>;
     let mut output: OutputTarget;
     {
-        let (out, guards) = open_output(s, of_is_device, seek_bytes, oflag_write_through, oflag_append, prog)?;
+        let (out, guards) = open_output(s, of_is_device, seek_bytes, oflag_append, prog)?;
         output = out;
         vol_guards = guards;
     }
@@ -223,7 +210,7 @@ fn verify_output(s: &Settings) -> Result<(), String> {
 
     // Open output device for reading
     let mut target: WindowsBlockDevice = if of_is_device {
-        WindowsBlockDevice::open(&canonical, OpenMode::ReadOnly, false)
+        WindowsBlockDevice::open(&canonical, OpenMode::ReadOnly)
             .map_err(|e| format!("{}: failed to open '{}': {}", "windd", of_path, e))?
     } else {
         return Err("--verify only supports device targets".to_string());

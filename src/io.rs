@@ -78,7 +78,7 @@ pub fn open_input(s: &Settings, prog: &str, _if_name: &str) -> Result<Box<dyn Re
     if let Some(ref if_path) = s.if_path {
         if s.decompress {
             let info = detect::detect_format(if_path);
-            let (reader, _tmp) = detect::open_image_reader(if_path, &info.format)
+            let reader = detect::open_image_reader(if_path, &info.format)
                 .map_err(|e| format!("{}: failed to open '{}': {}", prog, if_path, e))?;
             Ok(reader)
         } else {
@@ -160,7 +160,6 @@ pub fn open_output(
     s: &Settings,
     of_is_device: bool,
     seek_bytes: u64,
-    oflag_write_through: bool,
     oflag_append: bool,
     prog: &str,
 ) -> Result<(OutputTarget, Vec<volume::VolumeLockGuard>), String> {
@@ -182,7 +181,7 @@ pub fn open_output(
                 };
                 let guards = volume::prepare_disk_for_write(&canonical, &mountpoints)?;
                 let mode = OpenMode::ReadWrite; // need read for verify
-                let mut dev = WindowsBlockDevice::open(&canonical, mode, oflag_write_through)
+                let mut dev = WindowsBlockDevice::open(&canonical, mode)
                     .map_err(|e| format!("{}: failed to open '{}': {}", prog, of_path, e))?;
                 if seek_bytes > 0 {
                     dev.seek(seek_bytes)
@@ -192,7 +191,7 @@ pub fn open_output(
             } else {
                 // Volume-level write (e.g. "\\.\E:" — a specific partition volume)
                 let guards = volume::prepare_volume_for_write(&canonical)?;
-                let mut dev = WindowsBlockDevice::open(&canonical, OpenMode::WriteOnly, oflag_write_through)
+                let mut dev = WindowsBlockDevice::open(&canonical, OpenMode::WriteOnly)
                     .map_err(|e| format!("{}: failed to open '{}': {}", prog, of_path, e))?;
                 if seek_bytes > 0 {
                     dev.seek(seek_bytes)
