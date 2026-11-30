@@ -181,8 +181,8 @@ The script runs 18 numbered functional cases (24 assertions total) covering basi
 Push a version tag to build the Windows binaries and publish a GitHub Release:
 
 ```bash
-git tag v0.1.2
-git push origin v0.1.2
+git tag v0.1.3
+git push origin v0.1.3
 ```
 
 The workflow in [`.github/workflows/release.yml`](.github/workflows/release.yml) runs a two-pass release build (so `windd_setup.exe` embeds `windd.exe`), runs the functional tests, and attaches `windd.exe`, `windd_setup.exe`, and `SHA256SUMS.txt` to the release. Keep the tag and the version in `Cargo.toml` in sync.
